@@ -2,40 +2,30 @@
 // "Clipping & Blending" extension (Xeltalliv, MIT) so that it and SharkPool's Particle Engine no longer replace
 // renderer functions. Used when the stage is drawn, when a sprite is stamped and when pen lines are drawn.
 
-/** @type {WeakMap<WebGLRenderingContext, {canvas: object, framebuffer: object}>} */
+/** @type {WeakMap<WebGLRenderingContext, object>} */
 const tables = new WeakMap();
 
 /**
  * @param {WebGLRenderingContext} gl - the context.
- * @returns {{canvas: object, framebuffer: object}} blend mode name → [src RGB, dst RGB, src alpha, dst alpha,
- * equation], for drawing to the canvas and to a framebuffer (only the legacy modes differ).
+ * @returns {object} blend mode name → [src RGB, dst RGB, src alpha, dst alpha, equation], the same for the canvas
+ * and framebuffers (Desktop fork, section 266: the legacy modes that differed are gone).
  */
-const getTables = gl => {
+const getTable = gl => {
     let result = tables.get(gl);
     if (result) return result;
     // prettier-ignore
-    const framebuffer = Object.assign(Object.create(null), {
+    result = Object.assign(Object.create(null), {
         'default': [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.FUNC_ADD],
         'default behind': [gl.ONE_MINUS_DST_ALPHA, gl.ONE, gl.ONE_MINUS_DST_ALPHA, gl.ONE, gl.FUNC_ADD],
         'additive': [gl.ONE, gl.ONE, gl.ZERO, gl.ONE, gl.FUNC_ADD],
         'additive with alpha': [gl.ONE, gl.ONE, gl.ONE, gl.ONE, gl.FUNC_ADD],
-        'additive legacy': [gl.ONE, gl.ONE, gl.ONE, gl.ONE, gl.FUNC_ADD],
         'subtract': [gl.ONE, gl.ONE, gl.ZERO, gl.ONE, gl.FUNC_REVERSE_SUBTRACT],
         'subtract with alpha': [gl.ONE, gl.ONE, gl.ONE, gl.ONE, gl.FUNC_REVERSE_SUBTRACT],
-        'subtract legacy': [gl.ONE, gl.ONE, gl.ONE, gl.ONE, gl.FUNC_REVERSE_SUBTRACT],
         'multiply': [gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.FUNC_ADD],
         'invert': [gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.ZERO, gl.ONE, gl.FUNC_ADD],
-        'invert legacy': [
-            gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.FUNC_ADD
-        ],
         'mask': [gl.ZERO, gl.SRC_ALPHA, gl.ZERO, gl.SRC_ALPHA, gl.FUNC_ADD],
         'erase': [gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.FUNC_ADD]
     });
-    const canvas = Object.assign(Object.create(null), framebuffer, {
-        'subtract legacy': [gl.ONE, gl.ONE, gl.ZERO, gl.ONE, gl.FUNC_REVERSE_SUBTRACT],
-        'invert legacy': [gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.ZERO, gl.ONE, gl.FUNC_ADD]
-    });
-    result = {canvas, framebuffer};
     tables.set(gl, result);
     return result;
 };
@@ -61,7 +51,7 @@ const reset = gl => {
  * @returns {boolean} true when something other than normal drawing was set (call reset afterwards).
  */
 const apply = (gl, clipbox, blendMode, target, nativeSize) => {
-    const blends = getTables(gl)[target.toCanvas ? 'canvas' : 'framebuffer'];
+    const blends = getTable(gl);
     const blend = (blendMode !== null && blendMode !== 'default' && blends[blendMode]) || null;
     if (clipbox === null && blend === null) {
         reset(gl);
