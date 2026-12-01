@@ -21,6 +21,7 @@ const log = require('./util/log');
 const DrawModes = require('./DrawModes');
 const TouchingGrid = require('./TouchingGrid');
 const {makeKtx2Texture} = require('./pm-ktx2');
+const pmFitScale = require('./pm-backdrop-fit');
 
 // Desktop fork (section 190): a touching grid is used for lists of at least this many candidates, once this many
 // questions were asked about the list in a frame; fewer are quicker to compare one by one.
@@ -773,6 +774,21 @@ class RenderWebGL extends EventEmitter {
         const size = skin.size;
         const center = skin.rotationCenter;
         return [size[0], size[1], center[0], center[1]];
+    }
+
+    /**
+     * Desktop fork (section 356): how much a backdrop is scaled to fit the stage (pm-backdrop-fit.js, shared with the
+     * packager).
+     * @param {?string} mode - 'stretch', 'cover' or none
+     * @param {boolean} whole - scale by whole numbers
+     * @param {number} width - the backdrop's width in stage units
+     * @param {number} height - its height
+     * @param {number} stageWidth - the stage's width
+     * @param {number} stageHeight - its height
+     * @returns {Array<number>} [scaleX, scaleY]
+     */
+    pmFitScale (mode, whole, width, height, stageWidth, stageHeight) {
+        return pmFitScale(mode, whole, width, height, stageWidth, stageHeight);
     }
 
     /**
