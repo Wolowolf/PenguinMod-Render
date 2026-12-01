@@ -128,6 +128,13 @@ const loadStyles = () => {
     }
 };
 
+// Desktop fork (section 345): a texture with mipmaps (a bitmap backdrop shown much smaller) shrinks through them
+const pmFilterParams = (gl, texture, nearest) => {
+    if (nearest) return {minMag: gl.NEAREST};
+    if (texture.pmMip) return {min: gl.LINEAR_MIPMAP_LINEAR, mag: gl.LINEAR};
+    return {minMag: gl.LINEAR};
+};
+
 class RenderWebGL extends EventEmitter {
     /**
      * Check if this environment appears to support this renderer before attempting to create an instance.
@@ -752,6 +759,21 @@ class RenderWebGL extends EventEmitter {
      * @param {!int} skinId - a skin
      * @param {ImageBitmap} image - its image
      */
+    /**
+     * Desktop fork (section 345): mark a skin as a backdrop (a bitmap backdrop then picks its own scaling filter)
+     * and give its size and rotation center, in stage units.
+     * @param {int} skinId - a skin
+     * @returns {?Array<number>} [width, height, rotationCenterX, rotationCenterY], or null without that skin
+     */
+    pmUseAsBackdrop (skinId) {
+        const skin = this._allSkins[skinId];
+        if (!skin) return null;
+        skin.pmBackdrop = true;
+        const size = skin.size;
+        const center = skin.rotationCenter;
+        return [size[0], size[1], center[0], center[1]];
+    }
+
     pmSetDeferredBitmap (skinId, image) {
         const skin = this._allSkins[skinId];
         if (skin instanceof BitmapSkin) skin.setDeferredBitmap(image);
@@ -3057,9 +3079,8 @@ class RenderWebGL extends EventEmitter {
             if (opts.extraUniforms) Object.assign(uniforms, opts.extraUniforms);
 
             if (uniforms.u_skin) {
-                twgl.setTextureParameters(gl, uniforms.u_skin, {
-                    minMag: drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR
-                });
+                twgl.setTextureParameters(gl, uniforms.u_skin,
+                    pmFilterParams(gl, uniforms.u_skin, drawable.skin.useNearest(drawableScale, drawable)));
             }
 
             if (drawModes !== null && (drawModesSet || drawable.clipbox !== null || drawable.blendMode !== null)) {
@@ -3199,7 +3220,7 @@ class RenderWebGL extends EventEmitter {
         // always, since a skin's getTexture may have used the shared context since the last draw
         gl.useProgram(shader.program);
         twgl.setBuffersAndAttributes(gl, shader, this._bufferInfo);
-        twgl.setTextureParameters(gl, texture, {minMag: nearest ? gl.NEAREST : gl.LINEAR});
+        twgl.setTextureParameters(gl, texture, pmFilterParams(gl, texture, nearest));
         twgl.setUniforms(shader, {u_projectionMatrix: projection, u_skin: texture});
 
         if (!batch.buffer) batch.buffer = gl.createBuffer();

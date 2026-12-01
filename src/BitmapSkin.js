@@ -155,6 +155,9 @@ class BitmapSkin extends Skin {
     }
 
     this._setTexture(textureData);
+    // section 345: new pixels: no mipmaps yet, look at them again
+    this._texture.pmMip = false;
+    this._pmPixelArt = undefined;
 
     // Do these last in case any of the above throws an exception
     this._costumeResolution = costumeResolution || 2;
@@ -166,6 +169,68 @@ class BitmapSkin extends Skin {
     this._rotationCenter[1] = rotationCenter[1];
 
     this.emitWasAltered();
+  }
+
+  /**
+   * Desktop fork (section 345): a backdrop (pmBackdrop, set by pmUseAsBackdrop) picks its filter from its pixels and
+   * from how much it is scaled: one texel per screen pixel or grown pixel art: nearest (sharp); anything else smooth,
+   * and shown at under 3/4 of its size also through mipmaps (made once, WebGL 2 only). Other bitmaps: always nearest.
+   * @param {Array<number>} scale - screen-space scale, in percent of the skin's native size
+   * @returns {boolean} true for nearest-neighbor
+   */
+  useNearest(scale) {
+    if (!this.pmBackdrop || !this._texture) return true;
+    const res = this._costumeResolution;
+    const tx = Math.abs(scale[0]) / 100 / res;
+    const ty = Math.abs(scale[1]) / 100 / res;
+    if (tx > 0.99 && tx < 1.01 && ty > 0.99 && ty < 1.01) return true;
+    const smaller = Math.min(tx, ty);
+    if (smaller >= 0.99 && this._pmIsPixelArt()) return true;
+    if (smaller < 0.75) this._pmMakeMips();
+    return false;
+  }
+
+  /**
+   * Desktop fork (section 345): pixel art = at most 640×480 stage units (and 1280×960 texels) with at most 256 colors.
+   * Looked at once per image (the silhouette's pixels, also used for touching); not yet decoded: false, asked again later.
+   * @returns {boolean} whether this bitmap looks like pixel art
+   */
+  _pmIsPixelArt() {
+    if (this._pmPixelArt !== undefined) return this._pmPixelArt;
+    const texels = this._textureSize[0] * this._textureSize[1];
+    const res = this._costumeResolution;
+    if (texels > 640 * 480 * res * res || texels > 1280 * 960) {
+      this._pmPixelArt = false;
+      return false;
+    }
+    this._silhouette.unlazy();
+    const data = this._silhouette._colorData;
+    if (!data) return false;
+    const pixels = new Uint32Array(data.buffer, data.byteOffset, data.length >> 2);
+    const seen = new Set();
+    for (let i = 0; i < pixels.length; i++) {
+      const pixel = pixels[i];
+      if (!seen.has(pixel)) {
+        seen.add(pixel);
+        if (seen.size > 256) {
+          this._pmPixelArt = false;
+          return false;
+        }
+      }
+    }
+    this._pmPixelArt = true;
+    return true;
+  }
+
+  /** Desktop fork (section 345): give this texture mipmaps once (WebGL 2 only: WebGL 1 can't for most sizes). */
+  _pmMakeMips() {
+    const texture = this._texture;
+    if (texture.pmMip) return;
+    const gl = this._renderer.gl;
+    if (typeof WebGL2RenderingContext === "undefined" || !(gl instanceof WebGL2RenderingContext)) return;
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    texture.pmMip = true;
   }
 
   /**
