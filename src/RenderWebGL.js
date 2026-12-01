@@ -1327,7 +1327,8 @@ class RenderWebGL extends EventEmitter {
         const snapshotRequested = this._snapshotCallbacks.length > 0;
         // eslint-disable-next-line no-negated-condition
         if (!this.xrSplitting) {
-            // draw normally
+            // draw normally (section 351: the stage's own draw, where backdrops ask for a resampled copy)
+            this._pmMainDraw = true;
             this._drawThese(
                 this._drawList,
                 ShaderManager.DRAW_MODE.default,
@@ -1341,6 +1342,7 @@ class RenderWebGL extends EventEmitter {
                     }
                 }
             );
+            this._pmMainDraw = false;
         } else {
             // draw split
             const width = this.xrEnabled ? xrLayer.framebufferWidth : gl.canvas.width;

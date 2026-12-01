@@ -2,6 +2,7 @@ const twgl = require("twgl.js");
 
 const Skin = require("./Skin");
 const log = require("./util/log");
+const pmIsPixelArt = require("./pm-pixel-art");
 
 class BitmapSkin extends Skin {
   /**
@@ -25,6 +26,7 @@ class BitmapSkin extends Skin {
    */
   dispose() {
     this._pmCancel();
+    this._pmDropBake();
     if (this._texture) {
       this._renderer.gl.deleteTexture(this._texture);
       this._texture = null;
@@ -48,6 +50,8 @@ class BitmapSkin extends Skin {
    */
   // eslint-disable-next-line no-unused-vars
   getTexture(scale) {
+    // section 351: a backdrop resampled for exactly this drawn size
+    if (this._pmBaked && scale && this._pmBakedFor(scale)) return this._pmBaked;
     return this._texture || super.getTexture();
   }
 
@@ -104,6 +108,7 @@ class BitmapSkin extends Skin {
    * Desktop fork (section 165): back to what deferBitmap left, decoded again when it is needed.
    */
   pmFree() {
+    this._pmDropBake();
     this._renderer.gl.deleteTexture(this._texture);
     this._texture = null;
     this._pmDropSilhouette();
@@ -154,6 +159,7 @@ class BitmapSkin extends Skin {
       this._texture = twgl.createTexture(gl, textureOptions);
     }
 
+    this._pmDropBake();
     this._setTexture(textureData);
     // section 345: new pixels: no mipmaps yet, look at them again
     this._texture.pmMip = false;
@@ -172,54 +178,123 @@ class BitmapSkin extends Skin {
   }
 
   /**
-   * Desktop fork (section 345): a backdrop (pmBackdrop, set by pmUseAsBackdrop) picks its filter from its pixels and
-   * from how much it is scaled: one texel per screen pixel or grown pixel art: nearest (sharp); anything else smooth,
-   * and shown at under 3/4 of its size also through mipmaps (made once, WebGL 2 only). Other bitmaps: always nearest.
+   * Desktop fork (sections 345, 351): a backdrop (pmBackdrop, set by pmUseAsBackdrop) picks how it is drawn from its
+   * pixels and its drawn size in screen pixels: same size, or pixel art grown by a whole factor: nearest (sharp);
+   * otherwise a copy resampled once for that size (pm-resample.js, given by the editor as renderer.pmResample, made in
+   * the background a quarter second after the size stops changing), drawn 1:1; until it is ready, or without
+   * pmResample (packaged games, whose backdrops the packager already resampled): smooth, through mipmaps (made once,
+   * WebGL 2 only) when shown under 3/4 of its size. Other bitmaps: always nearest.
+   * Only the stage's own draw (renderer._pmMainDraw; not a thumbnail or another copy) asks for a resampled copy.
    * @param {Array<number>} scale - screen-space scale, in percent of the skin's native size
    * @returns {boolean} true for nearest-neighbor
    */
   useNearest(scale) {
     if (!this.pmBackdrop || !this._texture) return true;
-    const res = this._costumeResolution;
-    const tx = Math.abs(scale[0]) / 100 / res;
-    const ty = Math.abs(scale[1]) / 100 / res;
+    const target = this._pmTarget(scale);
+    if (this._pmBaked && this._pmBakedFor(scale, target)) return true;
+    const tx = target[0] / this._textureSize[0];
+    const ty = target[1] / this._textureSize[1];
     if (tx > 0.99 && tx < 1.01 && ty > 0.99 && ty < 1.01) return true;
-    const smaller = Math.min(tx, ty);
-    if (smaller >= 0.99 && this._pmIsPixelArt()) return true;
-    if (smaller < 0.75) this._pmMakeMips();
+    const pixelArt = this._pmIsPixelArt();
+    const whole = v => v >= 0.99 && Math.abs(v - Math.round(v)) < 0.01;
+    if (pixelArt && whole(tx) && whole(ty)) return true;
+    if (this._renderer._pmMainDraw) this._pmAskBake(target, pixelArt);
+    if (pixelArt && Math.min(tx, ty) >= 0.99) return true;
+    if (Math.min(tx, ty) < 0.75) this._pmMakeMips();
     return false;
   }
 
   /**
-   * Desktop fork (section 345): pixel art = at most 640×480 stage units (and 1280×960 texels) with at most 256 colors.
-   * Looked at once per image (the silhouette's pixels, also used for touching); not yet decoded: false, asked again later.
+   * Desktop fork (section 351): the drawn size in screen pixels (whole numbers).
+   * @param {Array<number>} scale - screen-space scale, in percent
+   * @returns {Array<int>} width and height
+   */
+  _pmTarget(scale) {
+    const k = 1 / 100 / this._costumeResolution;
+    return [
+      Math.max(1, Math.round(this._textureSize[0] * Math.abs(scale[0]) * k)),
+      Math.max(1, Math.round(this._textureSize[1] * Math.abs(scale[1]) * k))
+    ];
+  }
+
+  /** Desktop fork (section 351): whether the resampled copy is for this drawn size. */
+  _pmBakedFor(scale, target = this._pmTarget(scale)) {
+    return target[0] === this._pmBakedSize[0] && target[1] === this._pmBakedSize[1];
+  }
+
+  /**
+   * Desktop fork (section 351): ask for a copy resampled to this size, a quarter second after the last new size.
+   * @param {Array<int>} target - width and height in screen pixels
+   * @param {boolean} pixelArt - resample as pixel art
+   */
+  _pmAskBake(target, pixelArt) {
+    const renderer = this._renderer;
+    if (!renderer.pmResample) return;
+    const pending = this._pmBakePending;
+    if (pending && pending[0] === target[0] && pending[1] === target[1]) return;
+    const gl = renderer.gl;
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    // very large sizes: not worth the memory, mipmaps are kept
+    if (target[0] > max || target[1] > max || target[0] * target[1] > 3840 * 2160 * 2) return;
+    this._pmBakePending = target;
+    clearTimeout(this._pmBakeTimer);
+    this._pmBakeTimer = setTimeout(() => this._pmBake(target, pixelArt), 250);
+  }
+
+  /** Desktop fork (section 351): make the resampled copy (in the background) and use it once it is ready. */
+  _pmBake(target, pixelArt) {
+    this._silhouette.unlazy();
+    const data = this._silhouette._colorData;
+    if (!data) {
+      this._pmBakePending = null;
+      return;
+    }
+    const generation = this._pmBakeGeneration = (this._pmBakeGeneration || 0) + 1;
+    const [sw, sh] = this._textureSize;
+    this._renderer.pmResample({data: data.slice(0, sw * sh * 4), sw, sh, dw: target[0], dh: target[1], pixelArt})
+      .then(result => {
+        if (generation !== this._pmBakeGeneration || !this._texture) return;
+        const gl = this._renderer.gl;
+        if (!this._pmBaked) this._pmBaked = twgl.createTexture(gl, {auto: false, wrap: gl.CLAMP_TO_EDGE});
+        gl.bindTexture(gl.TEXTURE_2D, this._pmBaked);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, result.width, result.height, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+          new Uint8Array(result.data.buffer));
+        this._pmBakedSize = target;
+        this._pmBakePending = null;
+        this._renderer.dirty = true;
+      })
+      .catch(e => log.warn("Backdrop could not be resampled", e));
+  }
+
+  /** Desktop fork (section 351): forget the resampled copy (new pixels, freed or removed skin). */
+  _pmDropBake() {
+    clearTimeout(this._pmBakeTimer);
+    this._pmBakeGeneration = (this._pmBakeGeneration || 0) + 1;
+    this._pmBakePending = null;
+    if (this._pmBaked) {
+      this._renderer.gl.deleteTexture(this._pmBaked);
+      this._pmBaked = null;
+    }
+  }
+
+  /**
+   * Desktop fork (section 345): pixel art (pm-pixel-art.js), looked at once per image (the silhouette's pixels, also
+   * used for touching); not yet decoded: false, asked again later.
    * @returns {boolean} whether this bitmap looks like pixel art
    */
   _pmIsPixelArt() {
     if (this._pmPixelArt !== undefined) return this._pmPixelArt;
-    const texels = this._textureSize[0] * this._textureSize[1];
+    const [w, h] = this._textureSize;
     const res = this._costumeResolution;
-    if (texels > 640 * 480 * res * res || texels > 1280 * 960) {
+    if (w * h > 1280 * 960 || w * h > 640 * 480 * res * res) {
       this._pmPixelArt = false;
       return false;
     }
     this._silhouette.unlazy();
     const data = this._silhouette._colorData;
     if (!data) return false;
-    const pixels = new Uint32Array(data.buffer, data.byteOffset, data.length >> 2);
-    const seen = new Set();
-    for (let i = 0; i < pixels.length; i++) {
-      const pixel = pixels[i];
-      if (!seen.has(pixel)) {
-        seen.add(pixel);
-        if (seen.size > 256) {
-          this._pmPixelArt = false;
-          return false;
-        }
-      }
-    }
-    this._pmPixelArt = true;
-    return true;
+    this._pmPixelArt = pmIsPixelArt(data, w, h, res);
+    return this._pmPixelArt;
   }
 
   /** Desktop fork (section 345): give this texture mipmaps once (WebGL 2 only: WebGL 1 can't for most sizes). */
