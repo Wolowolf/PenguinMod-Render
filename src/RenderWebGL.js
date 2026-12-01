@@ -20,6 +20,7 @@ const CanvasMeasurementProvider = require('./util/canvas-measurement-provider');
 const log = require('./util/log');
 const DrawModes = require('./DrawModes');
 const TouchingGrid = require('./TouchingGrid');
+const {makeKtx2Texture} = require('./pm-ktx2');
 
 // Desktop fork (section 190): a touching grid is used for lists of at least this many candidates, once this many
 // questions were asked about the list in a frame; fewer are quicker to compare one by one.
@@ -772,6 +773,24 @@ class RenderWebGL extends EventEmitter {
         const size = skin.size;
         const center = skin.rotationCenter;
         return [size[0], size[1], center[0], center[1]];
+    }
+
+    /**
+     * Desktop fork (section 355): create a bitmap skin from a KTX2 file made by the packager (pm-ktx2.js).
+     * @param {Uint8Array} bytes - the KTX2 file
+     * @param {!int} costumeResolution - The resolution to use for this bitmap.
+     * @param {?Array<number>} rotationCenter - rotation center of the skin, or the middle
+     * @param {?Array<string>} allowed - graphics card formats it may use, see pm-ktx2.js
+     * @returns {Promise<int>} the ID for the new skin
+     */
+    pmCreateKtx2Skin (bytes, costumeResolution, rotationCenter, allowed) {
+        return makeKtx2Texture(this.gl, bytes, allowed).then(made => {
+            const skinId = this._nextSkinId++;
+            const newSkin = new BitmapSkin(skinId, this);
+            newSkin.pmSetKtx2(made, costumeResolution, rotationCenter);
+            this._allSkins[skinId] = newSkin;
+            return skinId;
+        });
     }
 
     pmSetDeferredBitmap (skinId, image) {

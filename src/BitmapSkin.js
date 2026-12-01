@@ -178,6 +178,39 @@ class BitmapSkin extends Skin {
   }
 
   /**
+   * Desktop fork (section 355): show a texture made from a compressed (KTX2) costume, see pm-ktx2.js.
+   * Never pixel art (the packager leaves pixel art uncompressed); pixel checks read a small copy made from the
+   * file only when one first runs.
+   * @param {object} made - from makeKtx2Texture
+   * @param {int} costumeResolution - The resolution to use for this bitmap.
+   * @param {Array<number>} [rotationCenter] - rotation center; without one, the middle of the image
+   */
+  pmSetKtx2(made, costumeResolution, rotationCenter) {
+    this._pmCancel();
+    this._pmRemake = null;
+    this._pmDropBake();
+    if (this._texture) this._renderer.gl.deleteTexture(this._texture);
+    this._texture = made.texture;
+    this._texture.pmMip = made.mip;
+    this._pmPixelArt = false;
+    this.pmKtx2 = made.format;
+    this.pmKtx2Bytes = made.bytes;
+    this._costumeResolution = costumeResolution || 2;
+    this._textureSize = [made.width, made.height];
+    const level = Math.max(0, Math.round(Math.log2(this._costumeResolution)));
+    this._silhouette.update({
+      width: Math.max(1, made.width >> level),
+      height: Math.max(1, made.height >> level),
+      pmPixels: () => made.pixels(level).data,
+    }, true);
+    if (typeof rotationCenter === "undefined")
+      rotationCenter = [made.width / 2 / this._costumeResolution, made.height / 2 / this._costumeResolution];
+    this._rotationCenter[0] = rotationCenter[0];
+    this._rotationCenter[1] = rotationCenter[1];
+    this.emitWasAltered();
+  }
+
+  /**
    * Desktop fork (sections 345, 351): a backdrop (pmBackdrop, set by pmUseAsBackdrop) picks how it is drawn from its
    * pixels and its drawn size in screen pixels: same size, or pixel art grown by a whole factor: nearest (sharp);
    * otherwise a copy resampled once for that size (pm-resample.js, given by the editor as renderer.pmResample, made in

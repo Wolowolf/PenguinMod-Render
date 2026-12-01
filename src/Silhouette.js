@@ -193,7 +193,10 @@ class Silhouette {
 
     const width = this._lazyData.width;
     const height = this._lazyData.height;
-    if (width && height) {
+    // Desktop fork (section 355): a compressed costume gives its pixels itself
+    if (this._lazyData.pmPixels) {
+      this._colorData = this._lazyData.pmPixels();
+    } else if (width && height) {
       const canvas = Silhouette._updateCanvas();
       canvas.width = width;
       canvas.height = height;
