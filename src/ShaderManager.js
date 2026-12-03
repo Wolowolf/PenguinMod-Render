@@ -244,11 +244,6 @@ ShaderManager.DRAW_MODE = {
     silhouette: 'silhouette',
 
     /**
-     * Draw only the parts of the drawable which match a particular color.
-     */
-    colorMask: 'colorMask',
-
-    /**
      * Draw a line with caps.
      */
     line: 'line',

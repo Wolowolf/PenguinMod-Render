@@ -193,7 +193,6 @@ canvas.addEventListener('click', event => {
 const drawStep = function () {
     renderer.draw();
     // renderer.getBounds(drawableID2);
-    // renderer.isTouchingColor(drawableID2, [255,255,255]);
     requestAnimationFrame(drawStep);
 };
 drawStep();

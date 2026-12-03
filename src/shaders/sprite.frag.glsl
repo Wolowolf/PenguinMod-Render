@@ -11,11 +11,6 @@ uniform float u_brightness;
 # endif // ENABLE_brightness
 #endif // DRAW_MODE_silhouette
 
-#ifdef DRAW_MODE_colorMask
-uniform vec3 u_colorMask;
-uniform float u_colorMaskTolerance;
-#endif // DRAW_MODE_colorMask
-
 #ifdef ENABLE_fisheye
 uniform float u_fisheye;
 #endif // ENABLE_fisheye
@@ -288,14 +283,6 @@ void main()
 	gl_FragColor = u_silhouetteColor;
 	#else // DRAW_MODE_silhouette
 
-	#ifdef DRAW_MODE_colorMask
-	vec3 maskDistance = abs(gl_FragColor.rgb - u_colorMask);
-	vec3 colorMaskTolerance = vec3(u_colorMaskTolerance, u_colorMaskTolerance, u_colorMaskTolerance);
-	if (any(greaterThan(maskDistance, colorMaskTolerance)))
-	{
-		discard;
-	}
-	#endif // DRAW_MODE_colorMask
 	#endif // DRAW_MODE_silhouette
 
 	#ifdef DRAW_MODE_straightAlpha

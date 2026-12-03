@@ -41,12 +41,6 @@ const __isTouchingDrawablesPoint = twgl.v3.create();
 const __candidatesBounds = new Rectangle();
 const __fenceBounds = new Rectangle();
 const __noTransform = [0, 0];
-const __touchingColor = new Uint8ClampedArray(4);
-const __blendColor = new Uint8ClampedArray(4);
-
-// More pixels than this and we give up to the GPU and take the cost of readPixels
-// Width * Height * Number of drawables at location
-const __cpuTouchingColorPixelCount = 4e4;
 
 /**
  * @callback RenderWebGL#idFilterFunc
@@ -63,44 +57,10 @@ const __cpuTouchingColorPixelCount = 4e4;
 const MAX_TOUCH_SIZE = [3, 3];
 
 /**
- * Passed to the uniforms for mask in touching color
- */
-const MASK_TOUCHING_COLOR_TOLERANCE = 2;
-
-/**
  * Maximum number of pixels in either dimension of "extracted drawable" data
  * @type {int}
  */
 const MAX_EXTRACTED_DRAWABLE_DIMENSION = 2048;
-
-/**
- * Determines if the mask color is "close enough" (only test the 6 top bits for
- * each color).    These bit masks are what scratch 2 used to use, so we do the same.
- * @param {Uint8Array} a A color3b or color4b value.
- * @param {Uint8Array} b A color3b or color4b value.
- * @returns {boolean} If the colors match within the parameters.
- */
-const maskMatches = (a, b) =>
-    // has some non-alpha component to test against
-    a[3] > 0 &&
-    (a[0] & 0b11111100) === (b[0] & 0b11111100) &&
-    (a[1] & 0b11111100) === (b[1] & 0b11111100) &&
-    (a[2] & 0b11111100) === (b[2] & 0b11111100);
-
-/**
- * Determines if the given color is "close enough" (only test the 5 top bits for
- * red and green, 4 bits for blue).    These bit masks are what scratch 2 used to use,
- * so we do the same.
- * @param {Uint8Array} a A color3b or color4b value.
- * @param {Uint8Array} b A color3b or color4b value / or a larger array when used with offsets
- * @param {number} offset An offset into the `b` array, which lets you use a larger array to test
- *                                    multiple values at the same time.
- * @returns {boolean} If the colors match within the parameters.
- */
-const colorMatches = (a, b, offset) =>
-    (a[0] & 0b11111000) === (b[offset + 0] & 0b11111000) &&
-    (a[1] & 0b11111000) === (b[offset + 1] & 0b11111000) &&
-    (a[2] & 0b11110000) === (b[offset + 2] & 0b11110000);
 
 /**
  * Sprite Fencing - The number of pixels a sprite is required to leave remaining
@@ -213,9 +173,6 @@ class RenderWebGL extends EventEmitter {
             );
         }
 
-        /** @type {RenderWebGL.UseGpuModes} */
-        this._useGpuMode = RenderWebGL.UseGpuModes.Automatic;
-
         /** @type {Drawable[]} */
         this._allDrawables = [];
 
@@ -268,12 +225,6 @@ class RenderWebGL extends EventEmitter {
 
         /** @type {function} */
         this._exitRegion = null;
-
-        /** @type {object} */
-        this._backgroundDrawRegionId = {
-            enter: () => this._enterDrawBackground(),
-            exit: () => this._exitDrawBackground()
-        };
 
         /** @type {Array.<snapshotCallback>} */
         this._snapshotCallbacks = [];
@@ -385,7 +336,7 @@ class RenderWebGL extends EventEmitter {
 
         /**
          * Whether projects should be able to access the contents of private skins such as webcams.
-         * If set to false, routines such as isTouchingColor will ignore private skins.
+         * If set to false, routines such as extractColor will ignore private skins.
          * Private skins will still be rendered on the canvas regardless of this setting.
          * This is set to true by default for compatibility with vanilla Scratch.
          * @type {boolean}
@@ -558,14 +509,6 @@ class RenderWebGL extends EventEmitter {
      */
     setDebugCanvas (canvas) {
         this._debugCanvas = canvas;
-    }
-
-    /**
-     * Control the use of the GPU or CPU paths in `isTouchingColor`.
-     * @param {RenderWebGL.UseGpuModes} useGpuMode - automatically decide, force CPU, or force GPU.
-     */
-    setUseGpuMode (useGpuMode) {
-        this._useGpuMode = useGpuMode;
     }
 
     /**
@@ -1563,264 +1506,6 @@ class RenderWebGL extends EventEmitter {
     getSkinRotationCenter (skinID) {
         const skin = this._allSkins[skinID];
         return skin.calculateRotationCenter();
-    }
-
-    /**
-     * Check if a particular Drawable is touching a particular color.
-     * Unlike touching drawable, if the "tester" is invisble, we will still test.
-     * @param {int} drawableID The ID of the Drawable to check.
-     * @param {Array<int>} color3b Test if the Drawable is touching this color.
-     * @param {Array<int>} [mask3b] Optionally mask the check to this part of Drawable.
-     * @returns {boolean} True iff the Drawable is touching the color.
-     */
-    isTouchingColor (drawableID, color3b, mask3b) {
-        const candidates = this._candidatesTouching(
-            drawableID,
-            this._visibleDrawList
-        );
-
-        let bounds;
-        if (colorMatches(color3b, this._backgroundColor3b, 0)) {
-            // If the color we're checking for is the background color, don't confine the check to
-            // candidate drawables' bounds--since the background spans the entire stage, we must check
-            // everything that lies inside the drawable.
-            bounds = this._touchingBounds(drawableID);
-            // e.g. empty costume, or off the stage
-            if (bounds === null) return false;
-        } else if (candidates.length === 0) {
-            // If not checking for the background color, we can return early if there are no candidate drawables.
-            return false;
-        } else {
-            bounds = this._candidatesBounds(candidates);
-        }
-
-        const maxPixelsForCPU = this._getMaxPixelsForCPU();
-
-        const debugCanvasContext =
-            this._debugCanvas &&
-            this._debugCanvas.getContext('2d', {willReadFrequently: true});
-        if (debugCanvasContext) {
-            this._debugCanvas.width = bounds.width;
-            this._debugCanvas.height = bounds.height;
-        }
-
-        // if there are just too many pixels to CPU render efficiently, we need to let readPixels happen
-        if (
-            bounds.width * bounds.height * (candidates.length + 1) >=
-            maxPixelsForCPU
-        ) {
-            this._isTouchingColorGpuStart(
-                drawableID,
-                candidates.map(({id}) => id).reverse(),
-                bounds,
-                color3b,
-                mask3b
-            );
-        }
-
-        const drawable = this._allDrawables[drawableID];
-        const point = __isTouchingDrawablesPoint;
-        const color = __touchingColor;
-        const hasMask = Boolean(mask3b);
-
-        drawable.updateCPURenderAttributes();
-
-        // Masked drawable ignores ghost effect
-        const effectMask = ~ShaderManager.EFFECT_INFO.ghost.mask;
-
-        // Scratch Space - +y is top
-        for (let y = bounds.bottom; y <= bounds.top; y++) {
-            if (
-                bounds.width * (y - bounds.bottom) * (candidates.length + 1) >=
-                maxPixelsForCPU
-            ) {
-                return this._isTouchingColorGpuFin(bounds, color3b, y - bounds.bottom);
-            }
-            for (let x = bounds.left; x <= bounds.right; x++) {
-                point[1] = y;
-                point[0] = x;
-                // if we use a mask, check our sample color...
-                if (
-                    hasMask
-                        ? maskMatches(
-                            Drawable.sampleColor4b(point, drawable, color, effectMask),
-                            mask3b
-                        )
-                        : drawable.isTouching(point)
-                ) {
-                    RenderWebGL.sampleColor3b(point, candidates, color);
-                    if (debugCanvasContext) {
-                        debugCanvasContext.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
-                        debugCanvasContext.fillRect(
-                            x - bounds.left,
-                            bounds.bottom - y,
-                            1,
-                            1
-                        );
-                    }
-                    // ...and the target color is drawn at this pixel
-                    if (colorMatches(color, color3b, 0)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    _getMaxPixelsForCPU () {
-        switch (this._useGpuMode) {
-        case RenderWebGL.UseGpuModes.ForceCPU:
-            return Infinity;
-        case RenderWebGL.UseGpuModes.ForceGPU:
-            return 0;
-        case RenderWebGL.UseGpuModes.Automatic:
-        default:
-            return __cpuTouchingColorPixelCount;
-        }
-    }
-
-    _enterDrawBackground () {
-        const gl = this.gl;
-        const currentShader = this._shaderManager.getShader(
-            ShaderManager.DRAW_MODE.background,
-            0
-        );
-        gl.disable(gl.BLEND);
-        gl.useProgram(currentShader.program);
-        twgl.setBuffersAndAttributes(gl, currentShader, this._bufferInfo);
-    }
-
-    _exitDrawBackground () {
-        const gl = this.gl;
-        gl.enable(gl.BLEND);
-    }
-
-    _isTouchingColorGpuStart (drawableID, candidateIDs, bounds, color3b, mask3b) {
-        this._doExitDrawRegion();
-
-        const gl = this._gl;
-        twgl.bindFramebufferInfo(gl, this._queryBufferInfo);
-
-        // Limit size of viewport to the bounds around the target Drawable,
-        // and create the projection matrix for the draw.
-        gl.viewport(0, 0, bounds.width, bounds.height);
-        const projection = twgl.m4.ortho(
-            bounds.left,
-            bounds.right,
-            bounds.top,
-            bounds.bottom,
-            -1,
-            1
-        );
-
-        // Clear the query buffer to fully transparent. This will be the color of pixels that fail the stencil test.
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-
-        let extraUniforms;
-        if (mask3b) {
-            extraUniforms = {
-                u_colorMask: [mask3b[0] / 255, mask3b[1] / 255, mask3b[2] / 255],
-                u_colorMaskTolerance: MASK_TOUCHING_COLOR_TOLERANCE / 255
-            };
-        }
-
-        try {
-            // Using the stencil buffer, mask out the drawing to either the drawable's alpha channel
-            // or pixels of the drawable which match the mask color, depending on whether a mask color is given.
-            // Masked-out pixels will not be checked.
-            gl.enable(gl.STENCIL_TEST);
-            gl.stencilFunc(gl.ALWAYS, 1, 1);
-            gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
-            gl.colorMask(false, false, false, false);
-            this._drawThese(
-                [drawableID],
-                mask3b
-                    ? ShaderManager.DRAW_MODE.colorMask
-                    : ShaderManager.DRAW_MODE.silhouette,
-                projection,
-                {
-                    extraUniforms,
-                    ignoreVisibility: true, // Touching color ignores sprite visibility,
-                    effectMask: ~ShaderManager.EFFECT_INFO.ghost.mask
-                }
-            );
-
-            gl.stencilFunc(gl.EQUAL, 1, 1);
-            gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-            gl.colorMask(true, true, true, true);
-
-            // Draw the background as a quad. Drawing a background with gl.clear will not mask to the stenciled area.
-            this.enterDrawRegion(this._backgroundDrawRegionId);
-
-            const uniforms = {
-                u_backgroundColor: this._backgroundColor4f
-            };
-
-            const currentShader = this._shaderManager.getShader(
-                ShaderManager.DRAW_MODE.background,
-                0
-            );
-            twgl.setUniforms(currentShader, uniforms);
-            twgl.drawBufferInfo(gl, this._bufferInfo, gl.TRIANGLES);
-
-            // Draw the candidate drawables on top of the background.
-            this._drawThese(
-                candidateIDs,
-                ShaderManager.DRAW_MODE.default,
-                projection,
-                {idFilterFunc: testID => testID !== drawableID}
-            );
-        } finally {
-            gl.colorMask(true, true, true, true);
-            gl.disable(gl.STENCIL_TEST);
-            this._doExitDrawRegion();
-        }
-    }
-
-    _isTouchingColorGpuFin (bounds, color3b, stop) {
-        const gl = this._gl;
-        const pixels = new Uint8Array(
-            Math.floor(bounds.width * (bounds.height - stop) * 4)
-        );
-        gl.readPixels(
-            0,
-            0,
-            bounds.width,
-            bounds.height - stop,
-            gl.RGBA,
-            gl.UNSIGNED_BYTE,
-            pixels
-        );
-
-        if (this._debugCanvas) {
-            this._debugCanvas.width = bounds.width;
-            this._debugCanvas.height = bounds.height;
-            const context = this._debugCanvas.getContext('2d', {
-                willReadFrequently: true
-            });
-            const imageData = context.getImageData(
-                0,
-                0,
-                bounds.width,
-                bounds.height - stop
-            );
-            imageData.data.set(pixels);
-            context.putImageData(imageData, 0, 0);
-        }
-
-        for (let pixelBase = 0; pixelBase < pixels.length; pixelBase += 4) {
-            // Transparent pixels are masked (either by the drawable's alpha channel or color mask).
-            if (
-                pixels[pixelBase + 3] !== 0 &&
-                colorMatches(color3b, pixels, pixelBase)
-            ) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -3167,7 +2852,7 @@ class RenderWebGL extends EventEmitter {
             }
 
             // Hidden drawables (e.g., by a "hide" block) are not drawn unless
-            // the ignoreVisibility flag is used (e.g. for stamping or touchingColor).
+            // the ignoreVisibility flag is used (e.g. for stamping).
             if (!drawable.getVisible() && !opts.ignoreVisibility) continue;
 
             // drawableScale is the "framebuffer-pixel-space" scale of the drawable, as percentages of the drawable's
@@ -3422,41 +3107,6 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Sample a "final" color from an array of drawables at a given scratch space.
-     * Will blend any alpha values with the drawables "below" it.
-     * @param {twgl.v3} vec Scratch Vector Space to sample
-     * @param {Array<Drawables>} drawables A list of drawables with the "top most"
-     *                            drawable at index 0
-     * @param {Uint8ClampedArray} dst The color3b space to store the answer in.
-     * @return {Uint8ClampedArray} The dst vector with everything blended down.
-     */
-    static sampleColor3b (vec, drawables, dst) {
-        dst = dst || new Uint8ClampedArray(3);
-        dst.fill(0);
-        let blendAlpha = 1;
-        for (let index = 0; blendAlpha !== 0 && index < drawables.length; index++) {
-            /*
-                        if (left > vec[0] || right < vec[0] ||
-                                bottom > vec[1] || top < vec[0]) {
-                                continue;
-                        }
-                        */
-            Drawable.sampleColor4b(vec, drawables[index].drawable, __blendColor);
-            // Equivalent to gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-            dst[0] += __blendColor[0] * blendAlpha;
-            dst[1] += __blendColor[1] * blendAlpha;
-            dst[2] += __blendColor[2] * blendAlpha;
-            blendAlpha *= 1 - __blendColor[3] / 255;
-        }
-        // Backdrop could be transparent, so we need to go to the "clear color" of the
-        // draw scene (white) as a fallback if everything was alpha
-        dst[0] += blendAlpha * 255;
-        dst[1] += blendAlpha * 255;
-        dst[2] += blendAlpha * 255;
-        return dst;
-    }
-
-    /**
      * @callback RenderWebGL#snapshotCallback
      * @param {string} dataURI Data URI of the snapshot of the renderer
      */
@@ -3511,27 +3161,6 @@ class RenderWebGL extends EventEmitter {
 // :3
 RenderWebGL.prototype.canHazPixels =
     RenderWebGL.prototype.extractDrawableScreenSpace;
-
-/**
- * Values for setUseGPU()
- * @enum {string}
- */
-RenderWebGL.UseGpuModes = {
-    /**
-     * Heuristically decide whether to use the GPU path, the CPU path, or a dynamic mixture of the two.
-     */
-    Automatic: 'Automatic',
-
-    /**
-     * Always use the GPU path.
-     */
-    ForceGPU: 'ForceGPU',
-
-    /**
-     * Always use the CPU path.
-     */
-    ForceCPU: 'ForceCPU'
-};
 
 /**
  * WebGL powerPreference used for future RenderWebGL instances.
