@@ -6,6 +6,7 @@ const ShaderManager = require('./ShaderManager');
 const EffectTransform = require('./EffectTransform');
 const log = require('./util/log');
 const DrawModes = require('./DrawModes');
+const {roundedToPolygon} = require('./pm-hitbox');
 
 /**
  * An internal workspace for calculating texture locations from world vectors
@@ -681,17 +682,38 @@ class Drawable {
             const size = skin.size;
             const center = skin.rotationCenter;
             const point = __hitPoint;
+            const place = (x, y) => {
+                point[0] = 0.5 - ((center[0] + x) / size[0]);
+                point[1] = ((center[1] - y) / size[1]) - 0.5;
+                point[2] = 0;
+                return twgl.m4.transformPoint(tm, point, point);
+            };
+            // Section 380: a radius scales with the drawable while it is scaled the same both ways; stretched, a
+            // rounded shape is turned into a plain polygon first
+            let radiusScale = -1;
             for (let p = 0; p < shapes.length; p++) {
-                const source = shapes[p];
+                let source = shapes[p];
+                if (source.r && radiusScale === -1) {
+                    const ox = place(0, 0)[0];
+                    const oy = point[1];
+                    const ux = place(1, 0)[0] - ox;
+                    const uy = point[1] - oy;
+                    const vx = place(0, 1)[0] - ox;
+                    const vy = point[1] - oy;
+                    const lu = Math.sqrt((ux * ux) + (uy * uy));
+                    const lv = Math.sqrt((vx * vx) + (vy * vy));
+                    const even = Math.abs(lu - lv) <= 1e-6 * Math.max(lu, lv) &&
+                        Math.abs((ux * vx) + (uy * vy)) <= 1e-6 * lu * lv;
+                    radiusScale = even ? lu : 0;
+                }
+                if (source.r && radiusScale === 0) source = roundedToPolygon(source);
                 const out = new Array(source.length);
                 for (let i = 0; i < source.length; i += 2) {
-                    point[0] = 0.5 - ((center[0] + source[i]) / size[0]);
-                    point[1] = ((center[1] - source[i + 1]) / size[1]) - 0.5;
-                    point[2] = 0;
-                    twgl.m4.transformPoint(tm, point, point);
+                    place(source[i], source[i + 1]);
                     out[i] = point[0];
                     out[i + 1] = point[1];
                 }
+                if (source.r) out.r = source.r * radiusScale;
                 polygons.push(out);
             }
         }

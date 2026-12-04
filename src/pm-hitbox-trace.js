@@ -5,7 +5,7 @@
 // Hertel-Mehlhorn), the only polygons touching compares. The paint editor's hitbox-shapes.js keeps its own copy of
 // the convex cut for shapes drawn by hand (the editor does not depend on the renderer).
 
-const {convexHull} = require('./pm-hitbox');
+const {convexHull, rounded, roundedToPolygon} = require('./pm-hitbox');
 
 // The automatic hitbox's tolerance, in costume units (the editor's tolerance input starts at it)
 const DEFAULT_TOLERANCE = 2;
@@ -14,6 +14,8 @@ const MAX_CELLS = 1000000;
 // A loop keeps at most this many corners (the tolerance grows until it does), a costume at most this many parts
 const MAX_CORNERS = 128;
 const MAX_LOOPS = 32;
+// Section 380: the radius of a rounded automatic hitbox's corners, in costume units (less for a small piece)
+const ROUND_RADIUS = 4;
 
 // Directions along cell edges (y down): right, down, left, up
 const DX = [1, 0, -1, 0];
@@ -306,16 +308,175 @@ const convexPieces = clean => {
 };
 
 /**
+ * Section 380: a part that is a circle or a pill within the tolerance, as that exact shape: its main direction (from
+ * its corners' spread), its half width as the radius, and every corner and edge middle of the outline no farther from
+ * the shape's edge than the tolerance.
+ * @param {Array<number>} loop - the part's outline, unsimplified
+ * @param {number} tolerance - in costume units
+ * @returns {?Array<number>} the core (one point: a circle, two: a pill) with its radius, or null
+ */
+const fitRound = (loop, tolerance) => {
+    const n = loop.length / 2;
+    if (n < 4) return null;
+    let mx = 0;
+    let my = 0;
+    for (let i = 0; i < loop.length; i += 2) {
+        mx += loop[i];
+        my += loop[i + 1];
+    }
+    mx /= n;
+    my /= n;
+    let xx = 0;
+    let xy = 0;
+    let yy = 0;
+    for (let i = 0; i < loop.length; i += 2) {
+        const dx = loop[i] - mx;
+        const dy = loop[i + 1] - my;
+        xx += dx * dx;
+        xy += dx * dy;
+        yy += dy * dy;
+    }
+    const angle = Math.atan2(2 * xy, xx - yy) / 2;
+    const ux = Math.cos(angle);
+    const uy = Math.sin(angle);
+    let minS = Infinity;
+    let maxS = -Infinity;
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (let i = 0; i < loop.length; i += 2) {
+        const dx = loop[i] - mx;
+        const dy = loop[i + 1] - my;
+        const s = (dx * ux) + (dy * uy);
+        const t = (dy * ux) - (dx * uy);
+        if (s < minS) minS = s;
+        if (s > maxS) maxS = s;
+        if (t < minT) minT = t;
+        if (t > maxT) maxT = t;
+    }
+    const r = (maxT - minT) / 2;
+    if (!(r > tolerance)) return null;
+    const t0 = (maxT + minT) / 2;
+    let s1 = minS + r;
+    let s2 = maxS - r;
+    if (s2 - s1 < tolerance) s1 = s2 = (minS + maxS) / 2;
+    const x0 = mx - (t0 * uy);
+    const y0 = my + (t0 * ux);
+    const core = s1 === s2 ? [x0 + (s1 * ux), y0 + (s1 * uy)] :
+        [x0 + (s1 * ux), y0 + (s1 * uy), x0 + (s2 * ux), y0 + (s2 * uy)];
+    const ax = core[0];
+    const ay = core[1];
+    const bx = core.length === 4 ? core[2] : ax;
+    const by = core.length === 4 ? core[3] : ay;
+    const off = (px, py) => Math.abs(Math.sqrt(segmentDistance2(px, py, ax, ay, bx, by)) - r);
+    for (let i = 0; i < loop.length; i += 2) {
+        const j = (i + 2) % loop.length;
+        if (off(loop[i], loop[i + 1]) > tolerance ||
+            off((loop[i] + loop[j]) / 2, (loop[i + 1] + loop[j + 1]) / 2) > tolerance) return null;
+    }
+    return rounded(core, r);
+};
+
+/**
+ * Section 380: a convex piece (counter-clockwise) moved in by r on every side: the core of the same piece with
+ * corners rounded by r. Each side's half-plane clips the piece in turn.
+ * @param {Array<number>} piece - flat
+ * @param {number} r - the radius
+ * @returns {?Array<number>} the core, or null when nothing (or no area) is left
+ */
+const shrinkConvex = (piece, r) => {
+    let out = piece;
+    const n = piece.length;
+    for (let i = 0; i < n && out.length >= 6; i += 2) {
+        const j = (i + 2) % n;
+        const ex = piece[j] - piece[i];
+        const ey = piece[j + 1] - piece[i + 1];
+        const length = Math.sqrt((ex * ex) + (ey * ey));
+        if (length === 0) continue;
+        // inside: to the left of the side, at least r away
+        const nx = -ey / length;
+        const ny = ex / length;
+        const c = (piece[i] * nx) + (piece[i + 1] * ny) + r;
+        const next = [];
+        for (let k = 0; k < out.length; k += 2) {
+            const k2 = (k + 2) % out.length;
+            const d1 = (out[k] * nx) + (out[k + 1] * ny) - c;
+            const d2 = (out[k2] * nx) + (out[k2 + 1] * ny) - c;
+            if (d1 >= 0) next.push(out[k], out[k + 1]);
+            if ((d1 >= 0) !== (d2 >= 0)) {
+                const t = d1 / (d1 - d2);
+                next.push(out[k] + ((out[k2] - out[k]) * t), out[k + 1] + ((out[k2 + 1] - out[k + 1]) * t));
+            }
+        }
+        out = next;
+    }
+    return out.length >= 6 && Math.abs(signedArea2(out)) > 1e-6 ? out : null;
+};
+
+/**
+ * Section 380: a counter-clockwise outline with its outward corners rounded by r (how a rounded hitbox looks, for
+ * the editor).
+ * @param {Array<number>} loop - flat
+ * @param {number} r - the radius
+ * @returns {Array<number>} flat
+ */
+const filletLoop = (loop, r) => {
+    const out = [];
+    const n = loop.length;
+    for (let i = 0; i < n; i += 2) {
+        const p = (i - 2 + n) % n;
+        const q = (i + 2) % n;
+        const vx = loop[i];
+        const vy = loop[i + 1];
+        let ax = loop[p] - vx;
+        let ay = loop[p + 1] - vy;
+        let bx = loop[q] - vx;
+        let by = loop[q + 1] - vy;
+        const la = Math.sqrt((ax * ax) + (ay * ay));
+        const lb = Math.sqrt((bx * bx) + (by * by));
+        const turn = (-ax * by) + (ay * bx);
+        if (la === 0 || lb === 0 || turn <= 0) {
+            out.push(vx, vy);
+            continue;
+        }
+        ax /= la;
+        ay /= la;
+        bx /= lb;
+        by /= lb;
+        const half = Math.acos(Math.max(-1, Math.min(1, (ax * bx) + (ay * by)))) / 2;
+        let trim = r / Math.tan(half);
+        trim = Math.min(trim, la / 2, lb / 2);
+        const radius = trim * Math.tan(half);
+        const mx = ax + bx;
+        const my = ay + by;
+        const ml = Math.sqrt((mx * mx) + (my * my));
+        const cx = vx + (mx / ml * (radius / Math.sin(half)));
+        const cy = vy + (my / ml * (radius / Math.sin(half)));
+        const start = Math.atan2(vy + (ay * trim) - cy, vx + (ax * trim) - cx);
+        let end = Math.atan2(vy + (by * trim) - cy, vx + (bx * trim) - cx);
+        while (end < start) end += 2 * Math.PI;
+        const steps = Math.max(2, Math.ceil((end - start) / (Math.PI / 8)));
+        for (let k = 0; k <= steps; k++) {
+            const angle = start + ((end - start) * k / steps);
+            out.push(cx + (radius * Math.cos(angle)), cy + (radius * Math.sin(angle)));
+        }
+    }
+    return out;
+};
+
+/**
  * A costume's traced outline.
  * @param {function} covers - (u, v) in 0..1 across the costume (v down) -> whether the costume covers that point
  * @param {Array<number>} size - the costume's size in costume units
  * @param {Array<number>} center - its rotation center in costume units (from the top left)
  * @param {number} tolerance - in costume units
- * @returns {{outlines: Array<Array<number>>, polygons: Array<Array<number>>}} outlines (one simple loop per part)
- * and their convex pieces, flat, counter-clockwise, in costume units around the rotation center, y up
+ * @param {boolean} [roundCorners] - section 380: every convex piece's corners rounded (ROUND_RADIUS)
+ * @returns {{outlines: Array<Array<number>>, polygons: Array<Array<number>>, shapes: Array<object>}} outlines (one
+ * simple loop per part, as the hitbox looks) and the hitbox (convex pieces, circles and pills: section 380), flat,
+ * counter-clockwise, in costume units around the rotation center, y up; shapes: one per part, as the project keeps
+ * them (polygon, circle or pill), for the paint editor's Trace
  */
-const traceCostume = (covers, size, center, tolerance) => {
-    const empty = {outlines: [], polygons: []};
+const traceCostume = (covers, size, center, tolerance, roundCorners) => {
+    const empty = {outlines: [], polygons: [], shapes: []};
     if (!(size[0] > 0 && size[1] > 0)) return empty;
     const cell = Math.max(1, Math.sqrt(size[0] * size[1] / MAX_CELLS));
     const width = Math.max(1, Math.ceil(size[0] / cell));
@@ -349,14 +510,35 @@ const traceCostume = (covers, size, center, tolerance) => {
         if (!simple) simple = points;
         const area2 = signedArea2(simple);
         if (Math.abs(area2) < minArea2) continue;
-        loops.push({points: area2 < 0 ? reverse(simple) : simple, area: Math.abs(area2)});
+        loops.push({points: area2 < 0 ? reverse(simple) : simple, area: Math.abs(area2),
+            round: fitRound(points, Math.max(tolerance, cell))});
     }
     loops.sort((a, b) => b.area - a.area);
-    const out = {outlines: [], polygons: []};
+    const out = {outlines: [], polygons: [], shapes: []};
+    const round = value => Math.round(value * 100) / 100;
     for (const loop of loops.slice(0, MAX_LOOPS)) {
+        if (loop.round) {
+            // Section 380: a circle or a pill
+            const core = loop.round;
+            out.polygons.push(core);
+            out.outlines.push(roundedToPolygon(core));
+            out.shapes.push(core.length === 2 ?
+                {type: 'circle', x: round(core[0]), y: round(core[1]), r: round(core.r)} :
+                {type: 'pill', x1: round(core[0]), y1: round(core[1]), x2: round(core[2]), y2: round(core[3]),
+                    r: round(core.r)});
+            continue;
+        }
         const pieces = convexPieces(loop.points);
-        out.outlines.push(loop.points);
-        if (pieces) {
+        out.outlines.push(roundCorners ? filletLoop(loop.points, ROUND_RADIUS) : loop.points);
+        out.shapes.push({type: 'polygon', points: loop.points.map(round)});
+        if (pieces && roundCorners) {
+            for (const piece of pieces) {
+                let core = null;
+                let r = ROUND_RADIUS;
+                for (let tries = 0; tries < 3 && !core; tries++, r /= 2) core = shrinkConvex(piece, r);
+                out.polygons.push(core ? rounded(core, r * 2) : piece);
+            }
+        } else if (pieces) {
             out.polygons.push(...pieces);
         } else {
             // No ear left to clip (not expected for a simple loop): this part is kept whole, as its hull
@@ -377,6 +559,9 @@ module.exports = {
     DEFAULT_TOLERANCE,
     traceCostume,
     // for tests
+    fitRound,
+    shrinkConvex,
+    filletLoop,
     traceLoops,
     insideMask,
     simplifyLoop,

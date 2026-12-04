@@ -4,6 +4,9 @@
 // arrays [x0, y0, x1, y1, ...]. Two shapes touch when they overlap by more than EPSILON (shapes that only meet
 // along an edge do not touch, so "move out of" leaves them apart); a point or rectangle touches a shape when it lies
 // inside or on its edge.
+// Section 380: a polygon may carry a radius (`polygon.r`): the shape is then everything within r of it, its
+// "core". A core of one point is an exact circle, of two points a pill, of three or more a polygon with rounded
+// corners. Shapes without a radius take the same paths as before.
 
 const CIRCLE_SIDES = 24;
 const EPSILON = 0.001;
@@ -44,6 +47,28 @@ const finite = value => {
     return isFinite(number) ? number : NaN;
 };
 
+/** A core with a radius (section 380). */
+const rounded = (core, r) => {
+    core.r = r;
+    return core;
+};
+
+/**
+ * A rounded shape as a plain convex polygon (for a stretched sprite, where a radius would not stay round).
+ * @param {Array<number>} p - a core with a radius
+ * @returns {Array<number>} the polygon, flat
+ */
+const roundedToPolygon = p => {
+    const points = [];
+    for (let k = 0; k < p.length; k += 2) {
+        for (let i = 0; i < CIRCLE_SIDES; i++) {
+            const angle = i * 2 * Math.PI / CIRCLE_SIDES;
+            points.push(p[k] + (p.r * Math.cos(angle)), p[k + 1] + (p.r * Math.sin(angle)));
+        }
+    }
+    return convexHull(points);
+};
+
 /**
  * A costume's hitbox shapes as convex polygons in costume units around the rotation center (y up). Shapes that
  * are not understood or have no area are left out; a polygon is made convex.
@@ -66,12 +91,12 @@ const shapesToPolygons = shapes => {
         } else if (shape.type === 'circle') {
             const r = Math.abs(finite(shape.r));
             if (!(r > 0) || isNaN(x) || isNaN(y)) continue;
-            const polygon = [];
-            for (let i = 0; i < CIRCLE_SIDES; i++) {
-                const angle = i * 2 * Math.PI / CIRCLE_SIDES;
-                polygon.push(x + (r * Math.cos(angle)), y + (r * Math.sin(angle)));
-            }
-            polygons.push(polygon);
+            polygons.push(rounded([x, y], r));
+        } else if (shape.type === 'pill') {
+            const r = Math.abs(finite(shape.r));
+            const ends = [shape.x1, shape.y1, shape.x2, shape.y2].map(finite);
+            if (!(r > 0) || ends.some(isNaN)) continue;
+            polygons.push(rounded(ends[0] === ends[2] && ends[1] === ends[3] ? [ends[0], ends[1]] : ends, r));
         } else if (shape.type === 'polygon' && Array.isArray(shape.points)) {
             const points = shape.points.map(finite);
             if (points.some(isNaN)) continue;
@@ -82,6 +107,130 @@ const shapesToPolygons = shapes => {
     return polygons;
 };
 
+// Edges of a core: a point has one edge of no length, a segment one edge, a polygon one per side
+const edgeCount = p => (p.length === 4 ? 2 : p.length);
+
+/** The point of segment a-b nearest to p, and the distance: [distance, x, y]. */
+const nearestOnSegment = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const length = (dx * dx) + (dy * dy);
+    let t = length === 0 ? 0 : (((px - ax) * dx) + ((py - ay) * dy)) / length;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const x = ax + (t * dx);
+    const y = ay + (t * dy);
+    return [Math.sqrt(((x - px) * (x - px)) + ((y - py) * (y - py))), x, y];
+};
+
+/**
+ * The nearest points of two cores (section 380), 0 apart when they overlap.
+ * @param {Array<number>} a - core
+ * @param {Array<number>} b - core
+ * @returns {Array<number>} [distance, ax, ay, bx, by]
+ */
+const nearestPoints = (a, b) => {
+    if (a.length >= 6 && pointInPolygon(a, b[0], b[1])) return [0, b[0], b[1], b[0], b[1]];
+    if (b.length >= 6 && pointInPolygon(b, a[0], a[1])) return [0, a[0], a[1], a[0], a[1]];
+    const best = [Infinity, 0, 0, 0, 0];
+    const na = edgeCount(a);
+    const nb = edgeCount(b);
+    for (let i = 0; i < na; i += 2) {
+        const i2 = (i + 2) % a.length;
+        for (let j = 0; j < nb; j += 2) {
+            const j2 = (j + 2) % b.length;
+            // Crossing edges
+            const rx = a[i2] - a[i];
+            const ry = a[i2 + 1] - a[i + 1];
+            const qx = b[j2] - b[j];
+            const qy = b[j2 + 1] - b[j + 1];
+            const denominator = (rx * qy) - (ry * qx);
+            if (denominator !== 0) {
+                const t = (((b[j] - a[i]) * qy) - ((b[j + 1] - a[i + 1]) * qx)) / denominator;
+                const u = (((b[j] - a[i]) * ry) - ((b[j + 1] - a[i + 1]) * rx)) / denominator;
+                if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+                    const x = a[i] + (t * rx);
+                    const y = a[i + 1] + (t * ry);
+                    return [0, x, y, x, y];
+                }
+            }
+            // A corner of one to the other's edge
+            let n = nearestOnSegment(a[i], a[i + 1], b[j], b[j + 1], b[j2], b[j2 + 1]);
+            if (n[0] < best[0]) {
+                best[0] = n[0]; best[1] = a[i]; best[2] = a[i + 1]; best[3] = n[1]; best[4] = n[2];
+            }
+            n = nearestOnSegment(b[j], b[j + 1], a[i], a[i + 1], a[i2], a[i2 + 1]);
+            if (n[0] < best[0]) {
+                best[0] = n[0]; best[1] = n[1]; best[2] = n[2]; best[3] = b[j]; best[4] = b[j + 1];
+            }
+        }
+    }
+    return best;
+};
+
+/**
+ * separation() for shapes of which one or both have a radius (section 380).
+ * @param {Array<number>} a - shape
+ * @param {Array<number>} b - shape
+ * @returns {?Array<number>} null when apart (or only meeting), else [dx, dy, depth]: moving a by (dx, dy) parts them
+ */
+const roundedSeparation = (a, b) => {
+    const reach = (a.r || 0) + (b.r || 0);
+    const near = nearestPoints(a, b);
+    if (near[0] > 0) {
+        const depth = reach - near[0];
+        if (depth <= EPSILON) return null;
+        const scale = depth / near[0];
+        return [(near[1] - near[3]) * scale, (near[2] - near[4]) * scale, depth];
+    }
+    // The cores overlap: the least push along the cores' edge normals, the radii added
+    let best = Infinity;
+    let bestX = 1;
+    let bestY = 0;
+    for (let pass = 0; pass < 2; pass++) {
+        const p = pass === 0 ? a : b;
+        const n = edgeCount(p);
+        for (let i = 0; i < n; i += 2) {
+            const j = (i + 2) % p.length;
+            let ax = p[j + 1] - p[i + 1];
+            let ay = p[i] - p[j];
+            const length = Math.sqrt((ax * ax) + (ay * ay));
+            if (length === 0) continue;
+            ax /= length;
+            ay /= length;
+            let minA = Infinity;
+            let maxA = -Infinity;
+            for (let k = 0; k < a.length; k += 2) {
+                const d = (a[k] * ax) + (a[k + 1] * ay);
+                if (d < minA) minA = d;
+                if (d > maxA) maxA = d;
+            }
+            let minB = Infinity;
+            let maxB = -Infinity;
+            for (let k = 0; k < b.length; k += 2) {
+                const d = (b[k] * ax) + (b[k + 1] * ay);
+                if (d < minB) minB = d;
+                if (d > maxB) maxB = d;
+            }
+            const pushUp = maxB - minA + reach;
+            const pushDown = maxA - minB + reach;
+            if (pushUp < best) {
+                best = pushUp;
+                bestX = ax;
+                bestY = ay;
+            }
+            if (pushDown < best) {
+                best = pushDown;
+                bestX = -ax;
+                bestY = -ay;
+            }
+        }
+    }
+    if (best === Infinity) best = reach; // two cores of one and the same point
+    if (best <= EPSILON) return null;
+    return [bestX * best, bestY * best, best];
+};
+
 /**
  * The overlap of two convex polygons along their edge normals (separating axis test).
  * @param {Array<number>} a - polygon
@@ -89,6 +238,7 @@ const shapesToPolygons = shapes => {
  * @returns {?Array<number>} null when apart (or only meeting), else [dx, dy, depth]: moving a by (dx, dy) parts them
  */
 const separation = (a, b) => {
+    if (a.r || b.r) return roundedSeparation(a, b);
     let best = Infinity;
     let bestX = 0;
     let bestY = 0;
@@ -177,7 +327,10 @@ const pointInPolygon = (p, x, y) => {
 };
 
 const pointInPolygons = (ps, x, y) => {
-    for (let i = 0; i < ps.length; i++) if (pointInPolygon(ps[i], x, y)) return true;
+    for (let i = 0; i < ps.length; i++) {
+        const p = ps[i];
+        if (p.r ? nearestPoints(p, [x, y])[0] <= p.r + EPSILON : pointInPolygon(p, x, y)) return true;
+    }
     return false;
 };
 
@@ -202,6 +355,15 @@ const polygonsTouchRect = (ps, left, right, bottom, top) => {
             if (p[k] > maxX) maxX = p[k];
             if (p[k + 1] < minY) minY = p[k + 1];
             if (p[k + 1] > maxY) maxY = p[k + 1];
+        }
+        if (p.r) {
+            // Section 380: the rectangle (or point) against the core, within the radius
+            const reach = p.r + EPSILON;
+            if (maxX + reach < left || minX - reach > right || maxY + reach < bottom || minY - reach > top) continue;
+            const rect = left === right && bottom === top ? [left, bottom] :
+                [left, bottom, right, bottom, right, top, left, top];
+            if (nearestPoints(p, rect)[0] <= p.r + EPSILON) return true;
+            continue;
         }
         if (maxX < left || minX > right || maxY < bottom || minY > top) continue;
         // The rectangle's axes pass; the polygon's edge normals decide.
@@ -269,6 +431,12 @@ const polygonsDistance = (as, bs) => {
         for (let j = 0; j < bs.length; j++) {
             const a = as[i];
             const b = bs[j];
+            if (a.r || b.r) {
+                const d = Math.max(0, nearestPoints(a, b)[0] - (a.r || 0) - (b.r || 0));
+                if (d === 0) return 0;
+                if (d < best) best = d;
+                continue;
+            }
             if (b.length === 2 ? pointInPolygon(a, b[0], b[1]) : separation(a, b) !== null) return 0;
             const d = Math.min(edgesDistance(a, b), edgesDistance(b, a));
             if (d < best) best = d;
@@ -290,7 +458,9 @@ const deepestSeparation = (as, bs, dx, dy) => {
     for (let i = 0; i < as.length; i++) {
         let a = as[i];
         if (dx !== 0 || dy !== 0) {
+            const r = a.r;
             a = a.slice();
+            if (r) a.r = r;
             for (let k = 0; k < a.length; k += 2) {
                 a[k] += dx;
                 a[k + 1] += dy;
@@ -313,6 +483,15 @@ const deepestSeparation = (as, bs, dx, dy) => {
  * @returns {Array<number>} [x, y]
  */
 const overlapPoint = (a, b) => {
+    if (a.r || b.r) {
+        // Section 380: between the nearest points of the cores, inside both shapes
+        const near = nearestPoints(a, b);
+        if (near[0] === 0) return [near[1], near[2]];
+        const from = Math.max(0, near[0] - (a.r || 0));
+        const to = Math.min(near[0], b.r || 0);
+        const t = ((from + to) / 2) / near[0];
+        return [near[3] + ((near[1] - near[3]) * t), near[4] + ((near[2] - near[4]) * t)];
+    }
     let sx = 0;
     let sy = 0;
     let count = 0;
@@ -344,6 +523,9 @@ const overlapPoint = (a, b) => {
 module.exports = {
     CIRCLE_SIDES,
     convexHull,
+    rounded,
+    roundedToPolygon,
+    nearestPoints,
     shapesToPolygons,
     polygonsOverlap,
     pointInPolygons,
