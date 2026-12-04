@@ -16,7 +16,8 @@
 // Section 386: a shape (but the first) covers at least 0.4 % of the costume's cells (no tiny circle on a tip); two
 // polygons or boxes near each other are also tried as one (their hull); the editor's fit tidies every set a level
 // can take (shapes pushed against and out of each other where that keeps the score; section 387: corners also
-// slide along their edges, pill ends along their axis, far first). Holes count as outside
+// slide along their edges, pill ends along their axis, far first; section 388: a corner inside another shape
+// together with a neighbour). Holes count as outside
 // (pm-hitbox-trace.js). Mixing kinds costs nothing extra: a circle against a polygon is as fast as two polygons
 // of that size (benchhitbox-pair-cost.cjs MATRIX=1).
 // Self-contained (no outside names, not even this file's: a minifier renames them; no for-of, spread or classes) so
@@ -877,6 +878,54 @@ const pmFitHitbox = job => {
                             }
                         } else if (tryMove(i, sign * step * dirs[d][1], sign * step * dirs[d][2])) {
                             moved = true;
+                        }
+                    }
+                }
+            }
+            // Section 388: a polygon corner inside another shape and a neighbour slid together along their edges
+            // (one alone turns the other's edge off the costume; together the edge can stay where it is needed)
+            if (s.kind === 3) {
+                const corners = m / 2;
+                const edgeDirs = c => {
+                    const out = [];
+                    for (let side = -1; side <= 1; side += 2) {
+                        const o = ((c + side + corners) % corners) * 2;
+                        const ex = p[o] - p[c * 2];
+                        const ey = p[o + 1] - p[(c * 2) + 1];
+                        const len = Math.sqrt((ex * ex) + (ey * ey));
+                        if (len > 0) out.push([ex / len, ey / len]);
+                    }
+                    return out;
+                };
+                const distances = [];
+                // six sizes, far first: the single slides after them settle the rest
+                for (let step = size / 2; step >= minStep * 2 && distances.length < 12; step /= 2) distances.push(step, -step);
+                for (let c = 0; c < corners; c++) {
+                    const sx = Math.floor(p[c * 2] * SUB);
+                    const sy = Math.floor(p[(c * 2) + 1] * SUB);
+                    if (sx < 0 || sy < 0 || sx >= sw || sy >= h * SUB || !count[(sy * sw) + sx]) continue;
+                    for (let side = -1; side <= 1; side += 2) {
+                        const nb = (c + side + corners) % corners;
+                        const dc = edgeDirs(c);
+                        const dn = edgeDirs(nb);
+                        for (let a = 0; a < dc.length; a++) {
+                            for (let b = 0; b < dn.length; b++) {
+                                for (let i = 0; i < distances.length; i++) {
+                                    for (let j = 0; j < distances.length; j++) {
+                                        for (let k = 0; k < m; k++) q[k] = p[k];
+                                        q[c * 2] += distances[i] * dc[a][0];
+                                        q[(c * 2) + 1] += distances[i] * dc[a][1];
+                                        q[nb * 2] += distances[j] * dn[b][0];
+                                        q[(nb * 2) + 1] += distances[j] * dn[b][1];
+                                        const value = evaluate(trial, base);
+                                        if (value < best) {
+                                            best = value;
+                                            for (let k = 0; k < m; k++) p[k] = q[k];
+                                            moved = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
