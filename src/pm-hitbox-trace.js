@@ -4,7 +4,9 @@
 // hitbox-shapes.js keeps its own copy of the convex cut for shapes drawn by hand (the editor does not depend on the
 // renderer).
 // Section 383: the grid and those pieces are the job of the hitbox search (pm-hitbox-fit.js), which picks the set of
-// circles, pills, boxes and polygons with the lowest cost + price x error for the costume's level. Here: the job
+// circles, pills, boxes and polygons with the lowest cost + price x error for the costume's level. Section 386: the
+// search's cells keep the costume's holes (a shape covering one pays for it like for any outside cell); only the
+// outline's walk fills them. Here: the job
 // (fitJob), its result in costume units (fitShapes), and the quick fit the engine makes itself for a costume
 // without a saved fit (traceCostume); the paint editor's thorough fit runs the same search in workers.
 
@@ -27,15 +29,16 @@ const DX = [1, 0, -1, 0];
 const DY = [0, 1, 0, -1];
 
 /**
- * Which cells are inside, holes filled: 1 inside, 0 outside, with an empty border.
+ * Which cells are inside, holes filled (unless keepHoles): 1 inside, 0 outside, with an empty border.
  * @param {function} inside - (x, y) of a cell -> whether the costume covers it
  * @param {number} width - cells across
  * @param {number} height - cells down
  * @param {number} [pad] - the border's width in cells, at least 1 (section 381: room for shapes reaching past the
  * costume by up to the tolerance)
+ * @param {boolean} [keepHoles] - section 386: holes stay outside
  * @returns {Uint8Array} the mask, (width + 2 pad) x (height + 2 pad)
  */
-const insideMask = (inside, width, height, pad = 1) => {
+const insideMask = (inside, width, height, pad = 1, keepHoles = false) => {
     const w = width + (2 * pad);
     const h = height + (2 * pad);
     const mask = new Uint8Array(w * h);
@@ -44,6 +47,7 @@ const insideMask = (inside, width, height, pad = 1) => {
             if (inside(x, y)) mask[((y + pad) * w) + x + pad] = 1;
         }
     }
+    if (keepHoles) return mask;
     // Empty cells reached from the border (8 neighbours, the counterpart of 4-neighbour parts) are outside; every
     // other empty cell is a hole and counts as inside
     const outside = new Uint8Array(w * h);
@@ -349,7 +353,7 @@ const fitJob = (covers, size, cells) => {
     const mask = insideMask((x, y) => {
         const part = share[(y * width) + x];
         return part >= 0.5 || (part > 0 && !half(x - 1, y) && !half(x + 1, y) && !half(x, y - 1) && !half(x, y + 1));
-    }, width, height, pad);
+    }, width, height, pad, true);
     const w = width + (2 * pad);
     const h = height + (2 * pad);
     let area = 0;

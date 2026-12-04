@@ -13,6 +13,11 @@
 // pattern search against the others, all shapes fitted again in turn; circles are tried as pills, pairs as one
 // pill, and shapes that no longer pay are removed. `rounds` adds an iterated local search (remove, replace or
 // shake shapes, search again, keep what scores lower) for the paint editor's thorough fit.
+// Section 386: a shape (but the first) covers at least 0.4 % of the costume's cells (no tiny circle on a tip); two
+// polygons or boxes near each other are also tried as one (their hull); the editor's fit tidies every set a level
+// can take (shapes pushed against and out of each other where that keeps the score). Holes count as outside
+// (pm-hitbox-trace.js). Mixing kinds costs nothing extra: a circle against a polygon is as fast as two polygons
+// of that size (benchhitbox-pair-cost.cjs MATRIX=1).
 // Self-contained (no outside names, not even this file's: a minifier renames them; no for-of, spread or classes) so
 // that it also runs as a worker's source.
 
@@ -20,7 +25,7 @@
  * @param {object} job - {mask: Uint8Array w x h (1 = costume), w, h, prices: the prices of the levels searched in
  * turn (pmHitboxPrice), polygons: Array<Array<number>> convex candidate polygons in cells, polish: each
  * shape taken out and the rest searched again, rounds: extra search rounds per level (0 = the quick fit), seed,
- * minStep: the finest step of the pattern search, in cells}
+ * minStep: the finest step of the pattern search, in cells, tidy: section 386, the sets a level can take tidied}
  * @returns {{solutions: Array<object>}} every set searched ({cost, error, shapes}; error without the price): shapes
  * {kind, p}, kind 0 circle [x, y, r], 1 pill [x1, y1, x2, y2, r], 2 box [x0, y0, x1, y1], 3 convex polygon [x0, y0,
  * ...]; in cells (y down). pmParetoHitbox keeps the best; a level takes one with pmPickHitbox.
@@ -356,9 +361,29 @@ const pmFitHitbox = job => {
         return prep ? shapeCost(s) + (scale * (errorChange(prep, base) + cornerError(s))) : Infinity;
     };
 
-    // Pattern search on one shape's numbers (and moving, turning and sizing it whole) against `base`
-    const optimize = (s, base, fine) => {
-        let best = worth(s, base);
+    // Section 386: the costume cells a shape covers (within half a cell of it)
+    const coveredCells = prep => {
+        const x0 = Math.max(0, Math.floor(prep.box[0] - 0.5));
+        const y0 = Math.max(0, Math.floor(prep.box[1] - 0.5));
+        const x1 = Math.min(w - 1, Math.ceil(prep.box[2]));
+        const y1 = Math.min(h - 1, Math.ceil(prep.box[3]));
+        let own = 0;
+        for (let y = y0; y <= y1; y++) {
+            for (let x = x0; x <= x1; x++) {
+                const i = (y * w) + x;
+                if (mask[i] && prep.sd(x + 0.5, y + 0.5) <= 0.5) own++;
+            }
+        }
+        return own;
+    };
+    // A shape (but the first) must cover at least this many costume cells (no tiny circle on a beak's tip)
+    const MIN_OWN = Math.max(2, area * 0.004);
+
+    // Pattern search on one shape's numbers (and moving, turning and sizing it whole) against `base`; `evaluate`
+    // (default its worth) is what it lowers
+    const optimize = (s, base, fine, evaluate) => {
+        if (!evaluate) evaluate = worth;
+        let best = evaluate(s, base);
         if (best === Infinity) return best;
         const p = s.p;
         const m = p.length;
@@ -376,7 +401,7 @@ const pmFitHitbox = job => {
         const q = trial.p;
         const delta = new Float64Array(m);
         const tryIt = () => {
-            let value = worth(trial, base);
+            let value = evaluate(trial, base);
             if (!(value < best - 1e-12)) {
                 for (let i = 0; i < m; i++) q[i] = p[i];
                 return false;
@@ -389,7 +414,7 @@ const pmFitHitbox = job => {
                     delta[i] *= 2;
                     q[i] = p[i] + delta[i];
                 }
-                value = worth(trial, base);
+                value = evaluate(trial, base);
                 if (!(value < best - 1e-12)) break;
             }
             for (let i = 0; i < m; i++) q[i] = p[i];
@@ -463,7 +488,7 @@ const pmFitHitbox = job => {
             optimize(list[k], others, true);
         }
     };
-    // Remove shapes that no longer pay for themselves (the least worth first)
+    // Remove shapes that no longer pay for themselves or cover too little of their own (the least worth first)
     const prune = list => {
         let changed = true;
         while (changed && list.length > 1) {
@@ -472,7 +497,9 @@ const pmFitHitbox = job => {
             let worstValue = 0;
             for (let k = 0; k < list.length; k++) {
                 fillNearest(others, list, k);
-                const value = worth(list[k], others);
+                let value = worth(list[k], others);
+                const prep = prepare(list[k]);
+                if (prep && coveredCells(prep) < MIN_OWN) value = Infinity;
                 if (value >= worstValue) {
                     worst = k;
                     worstValue = value;
@@ -598,6 +625,31 @@ const pmFitHitbox = job => {
         }
     }
 
+    // Section 386: a polygon's or box's corners (null for circles and pills), and the convex hull of points
+    const cornersOf = s => (s.kind === 3 ? s.p.slice() : s.kind === 2 ?
+        [s.p[0], s.p[1], s.p[2], s.p[1], s.p[2], s.p[3], s.p[0], s.p[3]] : null);
+    const hull = flat => {
+        const pts = [];
+        for (let i = 0; i < flat.length; i += 2) pts.push([flat[i], flat[i + 1]]);
+        pts.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+        const turn = (o, a, b) => ((a[0] - o[0]) * (b[1] - o[1])) - ((a[1] - o[1]) * (b[0] - o[0]));
+        const lower = [];
+        for (let i = 0; i < pts.length; i++) {
+            while (lower.length >= 2 && turn(lower[lower.length - 2], lower[lower.length - 1], pts[i]) <= 1e-9) lower.pop();
+            lower.push(pts[i]);
+        }
+        const upper = [];
+        for (let i = pts.length - 1; i >= 0; i--) {
+            while (upper.length >= 2 && turn(upper[upper.length - 2], upper[upper.length - 1], pts[i]) <= 1e-9) upper.pop();
+            upper.push(pts[i]);
+        }
+        lower.pop();
+        upper.pop();
+        const out = [];
+        const all = lower.concat(upper);
+        for (let i = 0; i < all.length; i++) out.push(all[i][0], all[i][1]);
+        return out;
+    };
     const overlapping = (a, b, margin) => a[0] - margin < b[2] && b[0] - margin < a[2] &&
         a[1] - margin < b[3] && b[1] - margin < a[3];
     // Fit shape k and the shapes near it again, each with the others fixed
@@ -641,6 +693,8 @@ const pmFitHitbox = job => {
             for (let t = 0; t < ranked.length && t < TRIES; t++) {
                 const s = copy(pool[ranked[t][1]]);
                 const value = optimize(s, nearest, false);
+                const prep = prepare(s);
+                if (list.length && (!prep || coveredCells(prep) < MIN_OWN)) continue;
                 if (value < bestValue) {
                     best = s;
                     bestValue = value;
@@ -700,7 +754,89 @@ const pmFitHitbox = job => {
                 }
             }
         }
+        // Section 386: two polygons (or boxes) near each other as one, the convex hull of both
+        for (let a = 0; a < list.length; a++) {
+            const ca = cornersOf(list[a]);
+            if (!ca) continue;
+            for (let b = a + 1; b < list.length; b++) {
+                const cb = cornersOf(list[b]);
+                if (!cb) continue;
+                const pa = prepare(list[a]);
+                const pb = prepare(list[b]);
+                if (!pa || !pb || !overlapping(pa.box, pb.box, margin)) continue;
+                const poly = {kind: 3, p: hull(ca.concat(cb))};
+                if (!prepare(poly)) continue;
+                const trial = [];
+                for (let k = 0; k < list.length; k++) if (k !== a && k !== b) trial.push(list[k]);
+                trial.push(poly);
+                fillNearest(others, trial, trial.length - 1);
+                optimize(poly, others, false);
+                const value = scoreOf(trial);
+                if (value < current) {
+                    list.length = 0;
+                    for (let k = 0; k < trial.length; k++) list.push(trial[k]);
+                    current = value;
+                    a = -1;
+                    break;
+                }
+            }
+        }
         return current;
+    };
+
+    // Section 386: tidy a set without changing its score: each shape is pushed against the others and out of them
+    // (fewer points of the picture covered twice or by none, fewer outside), only by moves that keep its worth. The
+    // score has room for that: a cell covered by two shapes is as good as by one, an edge half a cell off is free.
+    const SUB = 2;
+    const sw = w * SUB;
+    const count = new Uint8Array(sw * h * SUB);
+    // Each sample point of a shape's bounds inside it: f(index, cell)
+    const eachInside = (prep, f) => {
+        const x0 = Math.max(0, Math.floor(prep.box[0] * SUB));
+        const y0 = Math.max(0, Math.floor(prep.box[1] * SUB));
+        const x1 = Math.min(sw - 1, Math.ceil(prep.box[2] * SUB));
+        const y1 = Math.min((h * SUB) - 1, Math.ceil(prep.box[3] * SUB));
+        for (let y = y0; y <= y1; y++) {
+            const py = (y + 0.5) / SUB;
+            const cellRow = Math.floor(y / SUB) * w;
+            for (let x = x0; x <= x1; x++) {
+                if (prep.sd((x + 0.5) / SUB, py) <= 0) f((y * sw) + x, cellRow + Math.floor(x / SUB));
+            }
+        }
+    };
+    let tidySum = 0;
+    const addTidy = (j, i) => {
+        tidySum += mask[i] && count[j] === 0 ? -1 : 1;
+    };
+    const cover = (j, i) => {
+        if (count[j] < 255) count[j]++;
+    };
+    const uncover = (j, i) => {
+        if (count[j] > 0) count[j]--;
+    };
+    const tidy = list => {
+        count.fill(0);
+        for (let k = 0; k < list.length; k++) {
+            const prep = prepare(list[k]);
+            if (prep) eachInside(prep, cover);
+        }
+        for (let pass = 0; pass < 2; pass++) {
+            for (let k = 0; k < list.length; k++) {
+                const prep = prepare(list[k]);
+                if (!prep) continue;
+                eachInside(prep, uncover);
+                fillNearest(others, list, k);
+                const limit = worth(list[k], others) + 1e-9;
+                optimize(list[k], others, true, (t, base) => {
+                    const tp = prepare(t);
+                    if (!tp || !(worth(t, base) <= limit)) return Infinity;
+                    tidySum = 0;
+                    eachInside(tp, addTidy);
+                    return tidySum;
+                });
+                eachInside(prepare(list[k]), cover);
+            }
+        }
     };
     const search = list => {
         grow(list);
@@ -791,6 +927,23 @@ const pmFitHitbox = job => {
             }
         }
         previous = shapes;
+    }
+    // Section 386: every set that a level could take (no other beats it on both cost and error) tidied; its cost
+    // stays, its error does not grow (tidy compares worths at a price of 1)
+    // (only the editor's fit: it only changes how the shapes look, not how they touch)
+    const order = job.tidy ? solutions.slice().sort((x, y) => (x.cost - y.cost) || (x.error - y.error)) : [];
+    let lowest = Infinity;
+    scale = 1;
+    for (let j = 0; j < order.length; j++) {
+        const s = order[j];
+        if (!(s.error < lowest - 1e-12)) continue;
+        lowest = s.error;
+        tidy(s.shapes);
+        fillNearest(nearest, s.shapes, -1);
+        let error = totalError(nearest);
+        for (let k = 0; k < s.shapes.length; k++) error += cornerError(s.shapes[k]);
+        error /= perimeter * area;
+        if (error < s.error) s.error = error;
     }
     return {solutions};
 };
