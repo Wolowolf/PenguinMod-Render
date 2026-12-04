@@ -369,6 +369,115 @@ const segmentNear = (px, py, ax, ay, bx, by) => {
     return Math.sqrt(((x - px) * (x - px)) + ((y - py) * (y - py)));
 };
 
+/** segmentNear squared (section 385): the same number before its square root. */
+const segmentNear2 = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const length = (dx * dx) + (dy * dy);
+    let t = length === 0 ? 0 : (((px - ax) * dx) + ((py - ay) * dy)) / length;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const x = ax + (t * dx);
+    const y = ay + (t * dy);
+    return ((x - px) * (x - px)) + ((y - py) * (y - py));
+};
+
+/**
+ * Section 385: the distance from a point to a core (circle centre to the other shape), as nearestPoints finds it
+ * outside a polygon (its edges and corners), squared until the end. Inside a polygon is not checked here.
+ * @param {number} px - x
+ * @param {number} py - y
+ * @param {Array<number>} q - core
+ * @returns {number} the distance
+ */
+const pointCoreDistance = (px, py, q) => {
+    let best = Infinity;
+    const n = edgeCount(q);
+    for (let j = 0; j < n; j += 2) {
+        const j2 = (j + 2) % q.length;
+        let e = segmentNear2(px, py, q[j], q[j + 1], q[j2], q[j2 + 1]);
+        if (e < best) best = e;
+        e = ((q[j] - px) * (q[j] - px)) + ((q[j + 1] - py) * (q[j + 1] - py));
+        if (e < best) best = e;
+    }
+    return Math.sqrt(best);
+};
+
+/**
+ * Section 385: the distance between two cores of two points or more, as shapesApart works it out; -1 as soon as
+ * they are closer than `reach` - EPSILON (they touch).
+ * @param {Array<number>} a - core
+ * @param {Array<number>} b - core
+ * @param {number} reach - the radii added
+ * @returns {number} the distance, 0 when the cores meet, -1 when they touch
+ */
+const coreDistance = (a, b, reach) => {
+    if (a.length >= 6 && pointInPolygon(a, b[0], b[1])) return 0;
+    if (b.length >= 6 && pointInPolygon(b, a[0], a[1])) return 0;
+    let best = Infinity;
+    const na = edgeCount(a);
+    const nb = edgeCount(b);
+    for (let i = 0; i < na; i += 2) {
+        const i2 = (i + 2) % a.length;
+        const rx = a[i2] - a[i];
+        const ry = a[i2 + 1] - a[i + 1];
+        for (let j = 0; j < nb; j += 2) {
+            const j2 = (j + 2) % b.length;
+            const qx = b[j2] - b[j];
+            const qy = b[j2 + 1] - b[j + 1];
+            const denominator = (rx * qy) - (ry * qx);
+            if (denominator !== 0) {
+                const t = (((b[j] - a[i]) * qy) - ((b[j + 1] - a[i + 1]) * qx)) / denominator;
+                const u = (((b[j] - a[i]) * ry) - ((b[j + 1] - a[i + 1]) * rx)) / denominator;
+                if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return 0;
+            }
+            let d = segmentNear(a[i], a[i + 1], b[j], b[j + 1], b[j2], b[j2 + 1]);
+            if (d < best) best = d;
+            d = segmentNear(b[j], b[j + 1], a[i], a[i + 1], a[i2], a[i2 + 1]);
+            if (d < best) best = d;
+            if (!(best > 0)) return best;
+            if (reach - best > EPSILON) return -1;
+        }
+    }
+    return best;
+};
+
+/**
+ * Section 385: whether two shapes touch, with exactly the answer of "!shapesApart(a, b) && separation(a, b) !==
+ * null" (benchhitbox-pair-cost.cjs checks it on random pairs), in one pass for rounded shapes: a circle by its
+ * centre's distance to the other's core (inside a polygon only checked when it would be apart), other rounded pairs
+ * by the cores' distance as shapesApart works it out, without working it out again in separation(). Cores that
+ * meet touch when the radii add up to more than EPSILON (separation() then pushes at least that far); anything odd
+ * (radii of no size, not a number) asks separation() as before.
+ * @param {Array<number>} a - shape
+ * @param {Array<number>} b - shape
+ * @returns {boolean} whether they overlap by more than EPSILON
+ */
+const shapesTouch = (a, b) => {
+    const ba = shapeBox(a);
+    const bb = shapeBox(b);
+    if (ba[2] <= bb[0] || bb[2] <= ba[0] || ba[3] <= bb[1] || bb[3] <= ba[1]) return false;
+    if (!a.r && !b.r) return separation(a, b) !== null;
+    const reach = (a.r || 0) + (b.r || 0);
+    let d;
+    if (a.length === 2 || b.length === 2) {
+        const p = a.length === 2 ? a : b;
+        const q = p === a ? b : a;
+        d = pointCoreDistance(p[0], p[1], q);
+        if (d > 0) {
+            if (reach - d > EPSILON) return true;
+            if (!(q.length >= 6 && pointInPolygon(q, p[0], p[1]))) return false;
+            d = 0;
+        }
+    } else {
+        d = coreDistance(a, b, reach);
+        if (d === -1) return true;
+    }
+    if (d > 0) return reach - d > EPSILON;
+    if (d === 0 && reach > EPSILON) return true;
+    return separation(a, b) !== null;
+};
+
 /**
  * Whether two sets of polygons overlap.
  * @param {Array<Array<number>>} as - polygons
@@ -378,8 +487,7 @@ const segmentNear = (px, py, ax, ay, bx, by) => {
 const polygonsOverlap = (as, bs) => {
     for (let i = 0; i < as.length; i++) {
         for (let j = 0; j < bs.length; j++) {
-            if (shapesApart(as[i], bs[j])) continue;
-            if (separation(as[i], bs[j]) !== null) return true;
+            if (shapesTouch(as[i], bs[j])) return true;
         }
     }
     return false;
@@ -617,5 +725,6 @@ module.exports = {
     deepestSeparation,
     overlapPoint,
     separation,
-    shapesApart
+    shapesApart,
+    shapesTouch
 };

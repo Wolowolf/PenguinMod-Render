@@ -9,7 +9,7 @@
 // without a saved fit (traceCostume); the paint editor's thorough fit runs the same search in workers.
 
 const {rounded} = require('./pm-hitbox');
-const {pmFitHitbox, pmHitboxPrice, pmPickHitbox} = require('./pm-hitbox-fit');
+const {PM_HITBOX_COSTS, pmFitHitbox, pmHitboxPrice, pmPickHitbox} = require('./pm-hitbox-fit');
 
 // The automatic hitbox's level without one of its own: 1 (tight) .. 20 (cheap)
 const DEFAULT_LEVEL = 8;
@@ -443,7 +443,7 @@ const traceCostume = (covers, size, center, level, effects) => {
     const job = fitJob(covers, size, effects ? EFFECT_CELLS : QUICK_CELLS);
     if (!job) return {polygons: [], shapes: []};
     const result = pmFitHitbox({mask: job.mask, w: job.w, h: job.h, prices: [pmHitboxPrice(level)],
-        polygons: job.polygons, rounds: 0, seed: 1});
+        polygons: job.polygons, rounds: 0, seed: 1, costs: PM_HITBOX_COSTS});
     const pick = pmPickHitbox(result.solutions, level);
     return fitShapes(job, pick ? pick.shapes : [], center);
 };

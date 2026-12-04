@@ -1645,7 +1645,7 @@ class RenderWebGL extends EventEmitter {
             const bs = other.pmHitPolygons();
             for (let i = 0; i < as.length; i++) {
                 for (let j = 0; j < bs.length; j++) {
-                    if (!Hitbox.shapesApart(as[i], bs[j]) && Hitbox.separation(as[i], bs[j]) !== null) return Hitbox.overlapPoint(as[i], bs[j]);
+                    if (Hitbox.shapesTouch(as[i], bs[j])) return Hitbox.overlapPoint(as[i], bs[j]);
                 }
             }
         }

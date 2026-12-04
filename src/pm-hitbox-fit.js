@@ -25,13 +25,19 @@
  * {kind, p}, kind 0 circle [x, y, r], 1 pill [x1, y1, x2, y2, r], 2 box [x0, y0, x1, y1], 3 convex polygon [x0, y0,
  * ...]; in cells (y down). pmParetoHitbox keeps the best; a level takes one with pmPickHitbox.
  */
+/**
+ * Touching costs per shape (sections 383, 385): ns of one touching test against another shape whose bounding box
+ * overlaps it, averaged over all kinds, / 100, + 1 for its place in every pair loop (benchhitbox-pair-cost.cjs). A
+ * box is a polygon of 4 corners (the same test). The fit gets them in its job (it runs as a worker's source).
+ */
+const PM_HITBOX_COSTS = {circle: 1.58, pill: 1.75, polygon: 1.28, corner: 0.075};
+
 const pmFitHitbox = job => {
-    // Touching costs per shape (near-miss ns / 100 + 1 for its place in every pair loop; hitbox-pair-cost.cjs)
-    const COST_CIRCLE = 1.95;
-    const COST_PILL = 2.1;
-    const COST_BOX = 1.6;
-    const COST_POLY = 1.55;
-    const COST_CORNER = 0.04;
+    const COST_CIRCLE = job.costs.circle;
+    const COST_PILL = job.costs.pill;
+    const COST_POLY = job.costs.polygon;
+    const COST_CORNER = job.costs.corner;
+    const COST_BOX = COST_POLY + (4 * COST_CORNER);
     // The price of error at level 1 and at level 20 (geometric in between)
     const MAX_SHAPES = 32;
     const MAX_SEEDS = 48;
@@ -846,4 +852,23 @@ const pmPickHitbox = (solutions, level) => {
 const pmFitHitboxWorkerSource = () => `const fit = (${pmFitHitbox});
 onmessage = e => postMessage({id: e.data.id, result: fit(e.data.job)});`;
 
-module.exports = {pmFitHitbox, pmFitHitboxWorkerSource, pmHitboxPrice, pmParetoHitbox, pmPickHitbox};
+/**
+ * Section 385: a hitbox's touching cost, 1 being the cheapest single shape (a triangle) and more costing more.
+ * @param {Array<object>} shapes - box, circle, pill and polygon shapes as a project keeps them
+ * @returns {number} the cost
+ */
+const pmHitboxScore = shapes => {
+    const c = PM_HITBOX_COSTS;
+    const cheapest = Math.min(c.circle, c.pill, c.polygon + (3 * c.corner));
+    let sum = 0;
+    for (const s of shapes || []) {
+        if (!s) continue;
+        if (s.type === 'circle') sum += c.circle;
+        else if (s.type === 'pill') sum += c.pill;
+        else if (s.type === 'box') sum += c.polygon + (4 * c.corner);
+        else if (s.type === 'polygon' && Array.isArray(s.points)) sum += c.polygon + (c.corner * s.points.length / 2);
+    }
+    return sum / cheapest;
+};
+
+module.exports = {PM_HITBOX_COSTS, pmHitboxScore, pmFitHitbox, pmFitHitboxWorkerSource, pmHitboxPrice, pmParetoHitbox, pmPickHitbox};
