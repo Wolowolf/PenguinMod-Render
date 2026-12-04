@@ -151,7 +151,7 @@ class Drawable {
         this._pmHitPolys = null;
         this._pmHitDirty = true;
         this.pmHitboxOff = false;
-        // Section 379: the automatic hitbox (the costume's traced outline, costume units), made again with the hull
+        // Section 379: the automatic hitbox (its fitted shapes, section 381, costume units), made again with the hull
         this._pmTrace = null;
 
         this._skinWasAltered = this._skinWasAltered.bind(this);
@@ -662,8 +662,8 @@ class Drawable {
 
     /**
      * Desktop fork (section 373): this drawable's hitbox as convex polygons in stage space: its costume's own shapes
-     * (skin.pmHitPolys, costume units around the rotation center, y up) or else its traced outline (section 379), moved,
-     * turned and scaled like the drawable. Kept until the transform, outline or skin changes.
+     * (skin.pmHitPolys, costume units around the rotation center, y up) or else its automatic hitbox (sections 379,
+     * 381), moved, turned and scaled like the drawable. Kept until the transform, outline or skin changes.
      * @return {Array<Array<number>>} the polygons, flat [x0, y0, ...]; none for an empty or invisible outline
      */
     pmHitPolygons () {
@@ -671,7 +671,7 @@ class Drawable {
         const skin = this.skin;
         const polygons = [];
         if (skin) {
-            // The costume's own shapes, else its traced outline (section 379)
+            // The costume's own shapes, else its automatic hitbox (sections 379, 381)
             let shapes = skin.pmHitPolys;
             if (!shapes) {
                 if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);

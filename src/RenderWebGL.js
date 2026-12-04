@@ -2145,40 +2145,39 @@ class RenderWebGL extends EventEmitter {
     pmSetSkinHitboxes (skinId, shapes) {
         const skin = this._allSkins[skinId];
         if (!skin) return;
-        // Section 380: [{type: 'auto', rounded: true}] is the automatic hitbox with rounded corners
+        // Section 381: [{type: 'auto', tolerance}] is the automatic hitbox at its own tolerance
         const auto = !Array.isArray(shapes) || (shapes.length === 1 && shapes[0] && shapes[0].type === 'auto');
         skin.pmHitPolys = auto ? null : Hitbox.shapesToPolygons(shapes);
-        skin.pmAutoRounded = auto && !!shapes && !!shapes[0].rounded;
+        const tolerance = auto && shapes ? Number(shapes[0].tolerance) : NaN;
+        skin.pmAutoTolerance = tolerance > 0 && isFinite(tolerance) ? tolerance : HitboxTrace.DEFAULT_TOLERANCE;
         skin.emitWasAltered();
     }
 
     /**
-     * Desktop fork (section 379): a costume's traced outline (pm-hitbox-trace.js), the automatic hitbox of a costume
-     * without shapes of its own. Without a tolerance: the automatic hitbox itself, with the drawable's shape-changing
-     * effects, kept on the skin while those are off (like the hull, section 373). With one: the costume alone at that
-     * tolerance, for the paint editor's Trace.
+     * Desktop fork (sections 379, 381): a costume's automatic hitbox (pm-hitbox-trace.js), for a costume without
+     * shapes of its own. Without a tolerance: the automatic hitbox itself (the costume's tolerance), with the
+     * drawable's shape-changing effects. With one: the costume alone at that tolerance, for the paint editor's slider.
+     * Kept on the skin while no effect changes the shape (like the hull, section 373), for the last tolerance asked.
      * @param {int} drawableID - the drawable showing the costume
      * @param {number} [tolerance] - in costume units
-     * @param {boolean} [roundCorners] - with a tolerance: corners rounded (section 380); without, the costume's own
-     * choice (skin.pmAutoRounded)
-     * @returns {{outlines: Array<Array<number>>, polygons: Array<Array<number>>, shapes: Array<object>}} in costume
-     * units around the rotation center, y up (see traceCostume)
+     * @returns {{polygons: Array<Array<number>>, shapes: Array<object>}} in costume units around the rotation center,
+     * y up (see traceCostume)
      */
-    _pmTraceDrawable (drawableID, tolerance, roundCorners) {
+    _pmTraceDrawable (drawableID, tolerance) {
         const drawable = this._allDrawables[drawableID];
         const skin = drawable && drawable.skin;
-        if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0)) return {outlines: [], polygons: [], shapes: []};
+        if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0)) return {polygons: [], shapes: []};
         drawable.updateCPURenderAttributes();
         const automatic = typeof tolerance !== 'number';
-        const rounds = automatic ? !!skin.pmAutoRounded : !!roundCorners;
+        if (automatic) tolerance = skin.pmAutoTolerance || HitboxTrace.DEFAULT_TOLERANCE;
         const effects = automatic && (drawable.enabledEffects & SHAPE_EFFECTS) !== 0;
         const silhouette = skin._silhouette;
         const [width, height] = skin.size;
-        const cacheable = automatic && !effects && !!silhouette;
+        const cacheable = !effects && !!silhouette;
         if (cacheable) {
             const kept = skin._pmTrace;
             if (kept && kept.silhouette === silhouette && kept.count === silhouette._updateCount &&
-                kept.width === width && kept.height === height && kept.rounds === rounds) return kept.trace;
+                kept.width === width && kept.height === height && kept.tolerance === tolerance) return kept.trace;
         }
         const pixel = twgl.v3.create();
         const moved = twgl.v3.create();
@@ -2192,25 +2191,21 @@ class RenderWebGL extends EventEmitter {
             pixel[1] = v;
             return skin.isTouchingLinear(pixel);
         };
-        const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter,
-            automatic ? HitboxTrace.DEFAULT_TOLERANCE : tolerance, rounds);
-        if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, rounds, trace};
+        const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter, tolerance);
+        if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, tolerance, trace};
         return trace;
     }
 
     /**
-     * Desktop fork (sections 379, 380): a costume's traced outline for the paint editor.
+     * Desktop fork (sections 379, 381): a costume's automatic hitbox for the paint editor, as the shapes a project
+     * keeps (box, circle, pill, polygon), costume units around the rotation center, y up.
      * @param {int} drawableID - the drawable showing the costume
-     * @param {number} [tolerance] - in costume units; nothing: the automatic hitbox's
-     * @param {boolean} [roundCorners] - as the rounded automatic hitbox looks
-     * @returns {{outlines: Array<Array<number>>, shapes: Array<object>}} outlines (one flat counter-clockwise loop per
-     * part, as the hitbox looks) and the same parts as the shapes a project keeps (polygon, circle or pill), costume
-     * units around the rotation center, y up
+     * @param {number} [tolerance] - in costume units; nothing: the default
+     * @returns {Array<object>} the shapes
      */
-    pmTrace (drawableID, tolerance, roundCorners) {
-        const trace = this._pmTraceDrawable(drawableID,
-            typeof tolerance === 'number' ? tolerance : HitboxTrace.DEFAULT_TOLERANCE, roundCorners);
-        return {outlines: trace.outlines, shapes: trace.shapes};
+    pmTrace (drawableID, tolerance) {
+        return this._pmTraceDrawable(drawableID,
+            typeof tolerance === 'number' && tolerance > 0 ? tolerance : HitboxTrace.DEFAULT_TOLERANCE).shapes;
     }
 
     /**
