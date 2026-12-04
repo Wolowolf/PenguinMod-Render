@@ -858,6 +858,7 @@ class RenderWebGL extends EventEmitter {
      */
     updateSVGSkin (skinId, svgData, rotationCenter) {
         if (this._allSkins[skinId] instanceof SVGSkin) {
+            this._allSkins[skinId].pmAutoFit = null; // section 383: fitted to the old picture
             this._allSkins[skinId].setSVG(svgData, rotationCenter);
             return;
         }
@@ -877,6 +878,7 @@ class RenderWebGL extends EventEmitter {
      */
     updateBitmapSkin (skinId, imgData, bitmapResolution, rotationCenter) {
         if (this._allSkins[skinId] instanceof BitmapSkin) {
+            this._allSkins[skinId].pmAutoFit = null; // section 383: fitted to the old picture
             this._allSkins[skinId].setBitmap(
                 imgData,
                 bitmapResolution,
@@ -893,6 +895,10 @@ class RenderWebGL extends EventEmitter {
     _reskin (skinId, newSkin) {
         const oldSkin = this._allSkins[skinId];
         this._allSkins[skinId] = newSkin;
+        // Desktop fork (sections 373, 383): the costume's hitbox settings stay (a costume turned from vector into
+        // bitmap or back keeps them); its saved fit was for the old picture
+        newSkin.pmHitPolys = oldSkin.pmHitPolys;
+        newSkin.pmAutoLevel = oldSkin.pmAutoLevel;
 
         // Tell drawables to update
         for (const drawable of this._allDrawables) {
@@ -1639,7 +1645,7 @@ class RenderWebGL extends EventEmitter {
             const bs = other.pmHitPolygons();
             for (let i = 0; i < as.length; i++) {
                 for (let j = 0; j < bs.length; j++) {
-                    if (Hitbox.separation(as[i], bs[j]) !== null) return Hitbox.overlapPoint(as[i], bs[j]);
+                    if (!Hitbox.shapesApart(as[i], bs[j]) && Hitbox.separation(as[i], bs[j]) !== null) return Hitbox.overlapPoint(as[i], bs[j]);
                 }
             }
         }
@@ -2145,39 +2151,45 @@ class RenderWebGL extends EventEmitter {
     pmSetSkinHitboxes (skinId, shapes) {
         const skin = this._allSkins[skinId];
         if (!skin) return;
-        // Section 381: [{type: 'auto', tolerance}] is the automatic hitbox at its own tolerance
+        // Section 383: [{type: 'auto', level, fit}] is the automatic hitbox at its own level, with the shapes the
+        // editor fitted for it (the VM passes a fit only while it still matches the costume's picture)
         const auto = !Array.isArray(shapes) || (shapes.length === 1 && shapes[0] && shapes[0].type === 'auto');
         skin.pmHitPolys = auto ? null : Hitbox.shapesToPolygons(shapes);
-        const tolerance = auto && shapes ? Number(shapes[0].tolerance) : NaN;
-        skin.pmAutoTolerance = tolerance > 0 && isFinite(tolerance) ? tolerance : HitboxTrace.DEFAULT_TOLERANCE;
+        const entry = auto && shapes ? shapes[0] : null;
+        const level = entry ? Number(entry.level) : NaN;
+        skin.pmAutoLevel = level >= 1 && level <= 20 ? level : HitboxTrace.DEFAULT_LEVEL;
+        skin.pmAutoFit = entry && Array.isArray(entry.fit) ?
+            {polygons: Hitbox.shapesToPolygons(entry.fit), shapes: entry.fit} : null;
         skin.emitWasAltered();
     }
 
     /**
-     * Desktop fork (sections 379, 381): a costume's automatic hitbox (pm-hitbox-trace.js), for a costume without
-     * shapes of its own. Without a tolerance: the automatic hitbox itself (the costume's tolerance), with the
-     * drawable's shape-changing effects. With one: the costume alone at that tolerance, for the paint editor's slider.
-     * Kept on the skin while no effect changes the shape (like the hull, section 373), for the last tolerance asked.
+     * Desktop fork (sections 379, 381, 383): a costume's automatic hitbox (pm-hitbox-trace.js), for a costume without
+     * shapes of its own. Without a level: the automatic hitbox itself: the editor's saved fit, else the quick fit at
+     * the costume's level, with the drawable's shape-changing effects (which always take the quick fit). With one:
+     * the costume alone at that level (quick fit), for the paint editor until its thorough fit is done. The quick fit
+     * is kept on the skin while no effect changes the shape (like the hull, section 373), for the last level asked.
      * @param {int} drawableID - the drawable showing the costume
-     * @param {number} [tolerance] - in costume units
+     * @param {number} [level] - 1 (tight) .. 20 (cheap)
      * @returns {{polygons: Array<Array<number>>, shapes: Array<object>}} in costume units around the rotation center,
      * y up (see traceCostume)
      */
-    _pmTraceDrawable (drawableID, tolerance) {
+    _pmTraceDrawable (drawableID, level) {
         const drawable = this._allDrawables[drawableID];
         const skin = drawable && drawable.skin;
         if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0)) return {polygons: [], shapes: []};
         drawable.updateCPURenderAttributes();
-        const automatic = typeof tolerance !== 'number';
-        if (automatic) tolerance = skin.pmAutoTolerance || HitboxTrace.DEFAULT_TOLERANCE;
+        const automatic = typeof level !== 'number';
+        if (automatic) level = skin.pmAutoLevel || HitboxTrace.DEFAULT_LEVEL;
         const effects = automatic && (drawable.enabledEffects & SHAPE_EFFECTS) !== 0;
+        if (automatic && !effects && skin.pmAutoFit) return skin.pmAutoFit;
         const silhouette = skin._silhouette;
         const [width, height] = skin.size;
         const cacheable = !effects && !!silhouette;
         if (cacheable) {
             const kept = skin._pmTrace;
             if (kept && kept.silhouette === silhouette && kept.count === silhouette._updateCount &&
-                kept.width === width && kept.height === height && kept.tolerance === tolerance) return kept.trace;
+                kept.width === width && kept.height === height && kept.level === level) return kept.trace;
         }
         const pixel = twgl.v3.create();
         const moved = twgl.v3.create();
@@ -2191,21 +2203,51 @@ class RenderWebGL extends EventEmitter {
             pixel[1] = v;
             return skin.isTouchingLinear(pixel);
         };
-        const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter, tolerance);
-        if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, tolerance, trace};
+        const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter, level, effects);
+        if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, level, trace};
         return trace;
     }
 
     /**
-     * Desktop fork (sections 379, 381): a costume's automatic hitbox for the paint editor, as the shapes a project
-     * keeps (box, circle, pill, polygon), costume units around the rotation center, y up.
+     * Desktop fork (sections 379, 381, 383): a costume's quick automatic hitbox for the paint editor, as the shapes a
+     * project keeps (box, circle, pill, polygon), costume units around the rotation center, y up.
      * @param {int} drawableID - the drawable showing the costume
-     * @param {number} [tolerance] - in costume units; nothing: the default
+     * @param {number} [level] - 1 (tight) .. 20 (cheap); nothing: the default
      * @returns {Array<object>} the shapes
      */
-    pmTrace (drawableID, tolerance) {
+    pmTrace (drawableID, level) {
         return this._pmTraceDrawable(drawableID,
-            typeof tolerance === 'number' && tolerance > 0 ? tolerance : HitboxTrace.DEFAULT_TOLERANCE).shapes;
+            level >= 1 && level <= 20 ? level : HitboxTrace.DEFAULT_LEVEL).shapes;
+    }
+
+    /**
+     * Desktop fork (section 383): the job of a costume's thorough automatic hitbox fit (the paint editor runs it in
+     * workers: pm-hitbox-fit.js), sampled from the costume's picture at 100 % (a vector costume's silhouette is drawn
+     * at least that large first).
+     * @param {int} skinId - the costume's skin
+     * @returns {?object} the job (pm-hitbox-trace.js fitJob) and the rotation center; null without a picture
+     */
+    pmHitboxFitJob (skinId) {
+        const skin = this._allSkins[skinId];
+        if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0) || !skin.isTouchingLinear) return null;
+        skin.updateSilhouette([100, 100]);
+        const pixel = twgl.v3.create();
+        const job = HitboxTrace.fitJob((u, v) => {
+            pixel[0] = u;
+            pixel[1] = v;
+            return skin.isTouchingLinear(pixel);
+        }, skin.size, HitboxTrace.THOROUGH_CELLS);
+        return job && {job, center: skin.rotationCenter.slice()};
+    }
+
+    /**
+     * Desktop fork (section 383): shapes found by a fit (in its job's cells) as the shapes a project keeps.
+     * @param {object} fit - from pmHitboxFitJob
+     * @param {Array<object>} found - {kind, p} in cells
+     * @returns {Array<object>} the shapes, costume units around the rotation center, y up
+     */
+    pmHitboxFitShapes (fit, found) {
+        return HitboxTrace.fitShapes(fit.job, found, fit.center).shapes;
     }
 
     /**

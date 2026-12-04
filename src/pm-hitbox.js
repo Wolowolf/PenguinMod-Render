@@ -288,6 +288,88 @@ const separation = (a, b) => {
 };
 
 /**
+ * Section 383: a shape's bounding box, radius included, [left, bottom, right, top]; kept on the shape (the
+ * drawable's stage-space shapes are new arrays whenever it moves, so it never goes stale).
+ * @param {Array<number>} p - shape
+ * @returns {Array<number>} the box
+ */
+const shapeBox = p => {
+    let box = p._pmBox;
+    if (box) return box;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let k = 0; k < p.length; k += 2) {
+        if (p[k] < minX) minX = p[k];
+        if (p[k] > maxX) maxX = p[k];
+        if (p[k + 1] < minY) minY = p[k + 1];
+        if (p[k + 1] > maxY) maxY = p[k + 1];
+    }
+    const r = p.r || 0;
+    box = [minX - r, minY - r, maxX + r, maxY + r];
+    Object.defineProperty(p, '_pmBox', {value: box});
+    return box;
+};
+
+/**
+ * Section 383: whether two shapes are certainly apart, cheaply, with exactly the answer separation() would give
+ * (null): bounding boxes that do not overlap (shapes that at most meet never overlap by more than EPSILON), or for
+ * rounded shapes the cores' distance worked out as nearestPoints does it, without its arrays. False means "ask
+ * separation()".
+ * @param {Array<number>} a - shape
+ * @param {Array<number>} b - shape
+ * @returns {boolean} certainly apart
+ */
+const shapesApart = (a, b) => {
+    const ba = shapeBox(a);
+    const bb = shapeBox(b);
+    if (ba[2] <= bb[0] || bb[2] <= ba[0] || ba[3] <= bb[1] || bb[3] <= ba[1]) return true;
+    if (!a.r && !b.r) return false;
+    const reach = (a.r || 0) + (b.r || 0);
+    if (a.length >= 6 && pointInPolygon(a, b[0], b[1])) return false;
+    if (b.length >= 6 && pointInPolygon(b, a[0], a[1])) return false;
+    let best = Infinity;
+    const na = edgeCount(a);
+    const nb = edgeCount(b);
+    for (let i = 0; i < na; i += 2) {
+        const i2 = (i + 2) % a.length;
+        for (let j = 0; j < nb; j += 2) {
+            const j2 = (j + 2) % b.length;
+            const rx = a[i2] - a[i];
+            const ry = a[i2 + 1] - a[i + 1];
+            const qx = b[j2] - b[j];
+            const qy = b[j2 + 1] - b[j + 1];
+            const denominator = (rx * qy) - (ry * qx);
+            if (denominator !== 0) {
+                const t = (((b[j] - a[i]) * qy) - ((b[j + 1] - a[i + 1]) * qx)) / denominator;
+                const u = (((b[j] - a[i]) * ry) - ((b[j + 1] - a[i + 1]) * rx)) / denominator;
+                if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return false;
+            }
+            let d = segmentNear(a[i], a[i + 1], b[j], b[j + 1], b[j2], b[j2 + 1]);
+            if (d < best) best = d;
+            d = segmentNear(b[j], b[j + 1], a[i], a[i + 1], a[i2], a[i2 + 1]);
+            if (d < best) best = d;
+            if (!(best > 0) || reach - best > EPSILON) return false;
+        }
+    }
+    return best > 0 && reach - best <= EPSILON;
+};
+
+/** nearestOnSegment's distance alone, worked out the same way (the same number), without an array. */
+const segmentNear = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const length = (dx * dx) + (dy * dy);
+    let t = length === 0 ? 0 : (((px - ax) * dx) + ((py - ay) * dy)) / length;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const x = ax + (t * dx);
+    const y = ay + (t * dy);
+    return Math.sqrt(((x - px) * (x - px)) + ((y - py) * (y - py)));
+};
+
+/**
  * Whether two sets of polygons overlap.
  * @param {Array<Array<number>>} as - polygons
  * @param {Array<Array<number>>} bs - polygons
@@ -296,6 +378,7 @@ const separation = (a, b) => {
 const polygonsOverlap = (as, bs) => {
     for (let i = 0; i < as.length; i++) {
         for (let j = 0; j < bs.length; j++) {
+            if (shapesApart(as[i], bs[j])) continue;
             if (separation(as[i], bs[j]) !== null) return true;
         }
     }
@@ -533,5 +616,6 @@ module.exports = {
     polygonsDistance,
     deepestSeparation,
     overlapPoint,
-    separation
+    separation,
+    shapesApart
 };
