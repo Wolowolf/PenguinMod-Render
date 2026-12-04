@@ -15,7 +15,8 @@
 // shake shapes, search again, keep what scores lower) for the paint editor's thorough fit.
 // Section 386: a shape (but the first) covers at least 0.4 % of the costume's cells (no tiny circle on a tip); two
 // polygons or boxes near each other are also tried as one (their hull); the editor's fit tidies every set a level
-// can take (shapes pushed against and out of each other where that keeps the score). Holes count as outside
+// can take (shapes pushed against and out of each other where that keeps the score; section 387: corners also
+// slide along their edges, pill ends along their axis, far first). Holes count as outside
 // (pm-hitbox-trace.js). Mixing kinds costs nothing extra: a circle against a polygon is as fast as two polygons
 // of that size (benchhitbox-pair-cost.cjs MATRIX=1).
 // Self-contained (no outside names, not even this file's: a minifier renames them; no for-of, spread or classes) so
@@ -814,6 +815,75 @@ const pmFitHitbox = job => {
     const uncover = (j, i) => {
         if (count[j] > 0) count[j]--;
     };
+    // Section 387: slide a shape's points as far as they go along the lines they already lie on (a pill's end along
+    // its axis, a polygon's corner along either of its edges, a box's side across): first the whole size, then
+    // halved, so that a point leaves another shape (or reaches the costume's edge) in one move
+    const slideTidy = (s, base, evaluate) => {
+        const p = s.p;
+        const m = p.length;
+        const box = prepare(s).box;
+        const size = Math.max(box[2] - box[0], box[3] - box[1]);
+        let best = evaluate(s, base);
+        if (best === Infinity) return;
+        const trial = {kind: s.kind, p: p.slice()};
+        const q = trial.p;
+        // a point (index i: x, i + 1: y) moved by (dx, dy); for a box's sides only one of them
+        const tryMove = (i, dx, dy) => {
+            for (let k = 0; k < m; k++) q[k] = p[k];
+            q[i] += dx;
+            if (s.kind !== 2 || dy === 0) q[i + 1] += dy;
+            const value = evaluate(trial, base);
+            if (!(value < best)) return false;
+            best = value;
+            for (let k = 0; k < m; k++) p[k] = q[k];
+            return true;
+        };
+        for (let round = 0; round < 3; round++) {
+            let moved = false;
+            // the directions: [point index, unit x, unit y]
+            const dirs = [];
+            if (s.kind === 1) {
+                const ax = p[2] - p[0];
+                const ay = p[3] - p[1];
+                const len = Math.sqrt((ax * ax) + (ay * ay));
+                if (len > 0) dirs.push([0, ax / len, ay / len], [2, ax / len, ay / len]);
+            } else if (s.kind === 2) {
+                dirs.push([0, 1, 0], [2, 1, 0], [1, 0, 1], [3, 0, 1]);
+            } else if (s.kind === 3) {
+                const corners = m / 2;
+                for (let c = 0; c < corners; c++) {
+                    for (let side = -1; side <= 1; side += 2) {
+                        const o = ((c + side + corners) % corners) * 2;
+                        const ex = p[o] - p[c * 2];
+                        const ey = p[o + 1] - p[(c * 2) + 1];
+                        const len = Math.sqrt((ex * ex) + (ey * ey));
+                        if (len > 0) dirs.push([c * 2, ex / len, ey / len]);
+                    }
+                }
+            }
+            for (let d = 0; d < dirs.length; d++) {
+                const i = dirs[d][0];
+                for (let step = size; step >= minStep; step /= 2) {
+                    for (let sign = -1; sign <= 1; sign += 2) {
+                        // a box's y sides: the y numbers sit at index 1 and 3
+                        if (s.kind === 2 && dirs[d][1] === 0) {
+                            for (let k = 0; k < m; k++) q[k] = p[k];
+                            q[i] += sign * step;
+                            const value = evaluate(trial, base);
+                            if (value < best) {
+                                best = value;
+                                for (let k = 0; k < m; k++) p[k] = q[k];
+                                moved = true;
+                            }
+                        } else if (tryMove(i, sign * step * dirs[d][1], sign * step * dirs[d][2])) {
+                            moved = true;
+                        }
+                    }
+                }
+            }
+            if (!moved) return;
+        }
+    };
     const tidy = list => {
         count.fill(0);
         for (let k = 0; k < list.length; k++) {
@@ -827,13 +897,15 @@ const pmFitHitbox = job => {
                 eachInside(prep, uncover);
                 fillNearest(others, list, k);
                 const limit = worth(list[k], others) + 1e-9;
-                optimize(list[k], others, true, (t, base) => {
+                const evaluate = (t, base) => {
                     const tp = prepare(t);
                     if (!tp || !(worth(t, base) <= limit)) return Infinity;
                     tidySum = 0;
                     eachInside(tp, addTidy);
                     return tidySum;
-                });
+                };
+                slideTidy(list[k], others, evaluate);
+                optimize(list[k], others, false, evaluate);
                 eachInside(prepare(list[k]), cover);
             }
         }
