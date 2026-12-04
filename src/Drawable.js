@@ -150,6 +150,8 @@ class Drawable {
         this._pmHitPolys = null;
         this._pmHitDirty = true;
         this.pmHitboxOff = false;
+        // Section 379: the automatic hitbox (the costume's traced outline, costume units), made again with the hull
+        this._pmTrace = null;
 
         this._skinWasAltered = this._skinWasAltered.bind(this);
 
@@ -634,6 +636,7 @@ class Drawable {
     setConvexHullDirty () {
         this._convexHullDirty = true;
         this._pmHitDirty = true;
+        this._pmTrace = null;
         this._clearTouchingCache();
     }
 
@@ -658,7 +661,7 @@ class Drawable {
 
     /**
      * Desktop fork (section 373): this drawable's hitbox as convex polygons in stage space: its costume's own shapes
-     * (skin.pmHitPolys, costume units around the rotation center, y up) or else its outline (the convex hull), moved,
+     * (skin.pmHitPolys, costume units around the rotation center, y up) or else its traced outline (section 379), moved,
      * turned and scaled like the drawable. Kept until the transform, outline or skin changes.
      * @return {Array<Array<number>>} the polygons, flat [x0, y0, ...]; none for an empty or invisible outline
      */
@@ -667,45 +670,27 @@ class Drawable {
         const skin = this.skin;
         const polygons = [];
         if (skin) {
-            const custom = skin.pmHitPolys;
-            let hull = null;
-            if (!custom) {
-                if (this.needsConvexHullPoints()) {
-                    this.setConvexHullPoints(this._renderer._getConvexHullPointsForDrawable(this._id));
-                }
-                hull = this._convexHullPoints;
+            // The costume's own shapes, else its traced outline (section 379)
+            let shapes = skin.pmHitPolys;
+            if (!shapes) {
+                if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);
+                shapes = this._pmTrace.polygons;
             }
             if (this._transformDirty) this._calculateTransform();
             const tm = twgl.m4.multiply(this._uniforms.u_modelMatrix, __hullProjection, __hullMatrix);
             const size = skin.size;
+            const center = skin.rotationCenter;
             const point = __hitPoint;
-            if (custom) {
-                const center = skin.rotationCenter;
-                for (let p = 0; p < custom.length; p++) {
-                    const source = custom[p];
-                    const out = new Array(source.length);
-                    for (let i = 0; i < source.length; i += 2) {
-                        point[0] = 0.5 - ((center[0] + source[i]) / size[0]);
-                        point[1] = ((center[1] - source[i + 1]) / size[1]) - 0.5;
-                        point[2] = 0;
-                        twgl.m4.transformPoint(tm, point, point);
-                        out[i] = point[0];
-                        out[i + 1] = point[1];
-                    }
-                    polygons.push(out);
-                }
-            } else if (hull && hull.length >= 1) {
-                // The same points as _getTransformedHullPoints (pixel middles)
-                const halfX = 1 / size[0] / 2;
-                const halfY = 1 / size[1] / 2;
-                const out = new Array(hull.length * 2);
-                for (let i = 0; i < hull.length; i++) {
-                    point[0] = 0.5 + (-hull[i][0] / size[0]) - halfX;
-                    point[1] = (hull[i][1] / size[1]) - 0.5 + halfY;
+            for (let p = 0; p < shapes.length; p++) {
+                const source = shapes[p];
+                const out = new Array(source.length);
+                for (let i = 0; i < source.length; i += 2) {
+                    point[0] = 0.5 - ((center[0] + source[i]) / size[0]);
+                    point[1] = ((center[1] - source[i + 1]) / size[1]) - 0.5;
                     point[2] = 0;
                     twgl.m4.transformPoint(tm, point, point);
-                    out[i * 2] = point[0];
-                    out[(i * 2) + 1] = point[1];
+                    out[i] = point[0];
+                    out[i + 1] = point[1];
                 }
                 polygons.push(out);
             }

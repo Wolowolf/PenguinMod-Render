@@ -23,6 +23,7 @@ const TouchingGrid = require('./TouchingGrid');
 const {makeKtx2Texture} = require('./pm-ktx2');
 const pmFitScale = require('./pm-backdrop-fit');
 const Hitbox = require('./pm-hitbox');
+const HitboxTrace = require('./pm-hitbox-trace');
 
 // Desktop fork (section 190): a touching grid is used for lists of at least this many candidates, once this many
 // questions were asked about the list in a frame; fewer are quicker to compare one by one.
@@ -2145,6 +2146,60 @@ class RenderWebGL extends EventEmitter {
         if (!skin) return;
         skin.pmHitPolys = Array.isArray(shapes) ? Hitbox.shapesToPolygons(shapes) : null;
         skin.emitWasAltered();
+    }
+
+    /**
+     * Desktop fork (section 379): a costume's traced outline (pm-hitbox-trace.js), the automatic hitbox of a costume
+     * without shapes of its own. Without a tolerance: the automatic hitbox itself, with the drawable's shape-changing
+     * effects, kept on the skin while those are off (like the hull, section 373). With one: the costume alone at that
+     * tolerance, for the paint editor's Trace.
+     * @param {int} drawableID - the drawable showing the costume
+     * @param {number} [tolerance] - in costume units
+     * @returns {{outlines: Array<Array<number>>, polygons: Array<Array<number>>}} in costume units around the
+     * rotation center, y up (see traceCostume)
+     */
+    _pmTraceDrawable (drawableID, tolerance) {
+        const drawable = this._allDrawables[drawableID];
+        const skin = drawable && drawable.skin;
+        if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0)) return {outlines: [], polygons: []};
+        drawable.updateCPURenderAttributes();
+        const automatic = typeof tolerance !== 'number';
+        const effects = automatic && (drawable.enabledEffects & SHAPE_EFFECTS) !== 0;
+        const silhouette = skin._silhouette;
+        const [width, height] = skin.size;
+        const cacheable = automatic && !effects && !!silhouette;
+        if (cacheable) {
+            const kept = skin._pmTrace;
+            if (kept && kept.silhouette === silhouette && kept.count === silhouette._updateCount &&
+                kept.width === width && kept.height === height) return kept.trace;
+        }
+        const pixel = twgl.v3.create();
+        const moved = twgl.v3.create();
+        const covers = effects ? (u, v) => {
+            pixel[0] = u;
+            pixel[1] = v;
+            EffectTransform.transformPoint(drawable, pixel, moved);
+            return skin.isTouchingLinear(moved);
+        } : (u, v) => {
+            pixel[0] = u;
+            pixel[1] = v;
+            return skin.isTouchingLinear(pixel);
+        };
+        const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter,
+            automatic ? HitboxTrace.DEFAULT_TOLERANCE : tolerance);
+        if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, trace};
+        return trace;
+    }
+
+    /**
+     * Desktop fork (section 379): a costume's traced outline for the paint editor, one loop per part.
+     * @param {int} drawableID - the drawable showing the costume
+     * @param {number} [tolerance] - in costume units; nothing: the automatic hitbox's
+     * @returns {Array<Array<number>>} outlines, flat, counter-clockwise, costume units around the rotation center, y up
+     */
+    pmTraceOutlines (drawableID, tolerance) {
+        return this._pmTraceDrawable(drawableID,
+            typeof tolerance === 'number' ? tolerance : HitboxTrace.DEFAULT_TOLERANCE).outlines;
     }
 
     /**
