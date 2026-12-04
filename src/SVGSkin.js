@@ -281,6 +281,7 @@ class SVGSkin extends Skin {
     const largest = this._largestMIPScale * 100;
     this.resetMIPs();
     this._pmDropSilhouette();
+    this._pmRaster = null;
     this._canvas.width = this._canvas.height = 0;
     this._pmDefer(["_svgImageLoaded", "_silhouette"], () => {
       if (largest) this.getTexture([largest, largest]);
@@ -379,6 +380,8 @@ class SVGSkin extends Skin {
       }
 
       this.resetMIPs();
+      // Desktop fork (section 384): the automatic hitbox's own drawing of the old picture
+      this._pmRaster = null;
 
       if (typeof rotationCenter === "undefined")
         rotationCenter = this.calculateRotationCenter();

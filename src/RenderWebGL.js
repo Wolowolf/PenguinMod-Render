@@ -2191,18 +2191,15 @@ class RenderWebGL extends EventEmitter {
             if (kept && kept.silhouette === silhouette && kept.count === silhouette._updateCount &&
                 kept.width === width && kept.height === height && kept.level === level) return kept.trace;
         }
+        const sharp = this._pmCostumeCovers(skin);
         const pixel = twgl.v3.create();
         const moved = twgl.v3.create();
         const covers = effects ? (u, v) => {
             pixel[0] = u;
             pixel[1] = v;
             EffectTransform.transformPoint(drawable, pixel, moved);
-            return skin.isTouchingLinear(moved);
-        } : (u, v) => {
-            pixel[0] = u;
-            pixel[1] = v;
-            return skin.isTouchingLinear(pixel);
-        };
+            return sharp(moved[0], moved[1]);
+        } : sharp;
         const trace = HitboxTrace.traceCostume(covers, skin.size, skin.rotationCenter, level, effects);
         if (cacheable) skin._pmTrace = {silhouette, count: silhouette._updateCount, width, height, level, trace};
         return trace;
@@ -2230,14 +2227,61 @@ class RenderWebGL extends EventEmitter {
     pmHitboxFitJob (skinId) {
         const skin = this._allSkins[skinId];
         if (!skin || !(skin.size[0] > 0 && skin.size[1] > 0) || !skin.isTouchingLinear) return null;
-        skin.updateSilhouette([100, 100]);
-        const pixel = twgl.v3.create();
-        const job = HitboxTrace.fitJob((u, v) => {
-            pixel[0] = u;
-            pixel[1] = v;
-            return skin.isTouchingLinear(pixel);
-        }, skin.size, HitboxTrace.THOROUGH_CELLS);
+        const job = HitboxTrace.fitJob(this._pmCostumeCovers(skin), skin.size, HitboxTrace.THOROUGH_CELLS);
         return job && {job, center: skin.rotationCenter.slice()};
+    }
+
+    /**
+     * Desktop fork (section 384): whether a costume covers a point, as every automatic hitbox fit reads it. The same
+     * for a costume wherever it is fitted (editor or game, whatever the stage drew before): a vector costume is drawn
+     * at a fixed resolution of its own (about 16 pixels per cell of the thorough fit, at most 8 per costume unit),
+     * read at the nearest pixel with half its alpha as the edge; a bitmap costume's own pixels the same way. (The
+     * silhouette's resolution depends on how large the costume was last drawn, and its 4-pixel test reaches a pixel
+     * past the right and bottom edge: at 1x that made the costume a cell fatter.)
+     * @param {Skin} skin - the costume's skin
+     * @returns {function} (u, v) in 0..1 across the costume (v down) -> whether the costume covers that point
+     */
+    _pmCostumeCovers (skin) {
+        skin.updateSilhouette([100, 100]);
+        if (!(skin instanceof SVGSkin) || !skin._svgImageLoaded) {
+            const silhouette = skin._silhouette;
+            if (silhouette.unlazy) silhouette.unlazy();
+            const sw = silhouette._width;
+            const sh = silhouette._height;
+            const data = silhouette._colorData;
+            if (!data) return () => false;
+            return (u, v) => {
+                const x = Math.floor(u * sw);
+                const y = Math.floor(v * sh);
+                return x >= 0 && y >= 0 && x < sw && y < sh && data[(((y * sw) + x) * 4) + 3] >= 128;
+            };
+        }
+        const image = skin._svgImage;
+        let raster = skin._pmRaster;
+        if (!raster) {
+            const [width, height] = skin.size;
+            const PIXELS_PER_CELL = 16;
+            // fewer than one pixel per costume unit for a large costume: the drawing stays ~57,600 pixels
+            const perUnit = Math.min(8, Math.sqrt(HitboxTrace.THOROUGH_CELLS * PIXELS_PER_CELL / (width * height)));
+            const w = Math.max(1, Math.ceil(width * perUnit));
+            const h = Math.max(1, Math.ceil(height * perUnit));
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const context = canvas.getContext('2d', {willReadFrequently: true});
+            context.setTransform(w / width, 0, 0, h / height, 0, 0);
+            context.drawImage(image, 0, 0);
+            const rgba = context.getImageData(0, 0, w, h).data;
+            const alpha = new Uint8Array(w * h);
+            for (let i = 0; i < alpha.length; i++) alpha[i] = rgba[(i * 4) + 3] >= 128 ? 1 : 0;
+            raster = skin._pmRaster = {w, h, alpha};
+        }
+        const {w, h, alpha} = raster;
+        return (u, v) => {
+            const x = Math.floor(u * w);
+            const y = Math.floor(v * h);
+            return x >= 0 && y >= 0 && x < w && y < h && alpha[(y * w) + x] === 1;
+        };
     }
 
     /**
