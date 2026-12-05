@@ -28,6 +28,8 @@
  * turn (pmHitboxPrice), polygons: Array<Array<number>> convex candidate polygons in cells, polish: each
  * shape taken out and the rest searched again, rounds: extra search rounds per level (0 = the quick fit), seed,
  * minStep: the finest step of the pattern search, in cells, tidy: section 386, the sets a level can take tidied}
+ * @param {?function} report - section 389: called now and then while searching with {fraction: 0 .. 1 of this job
+ * done, solutions: the sets recorded since the last report (not tidied yet)}, at most every 100 ms
  * @returns {{solutions: Array<object>}} every set searched ({cost, error, shapes}; error without the price): shapes
  * {kind, p}, kind 0 circle [x, y, r], 1 pill [x1, y1, x2, y2, r], 2 box [x0, y0, x1, y1], 3 convex polygon [x0, y0,
  * ...]; in cells (y down). pmParetoHitbox keeps the best; a level takes one with pmPickHitbox.
@@ -39,7 +41,7 @@
  */
 const PM_HITBOX_COSTS = {circle: 1.58, pill: 1.75, polygon: 1.28, corner: 0.075};
 
-const pmFitHitbox = job => {
+const pmFitHitbox = (job, report) => {
     const COST_CIRCLE = job.costs.circle;
     const COST_PILL = job.costs.pill;
     const COST_POLY = job.costs.polygon;
@@ -986,6 +988,24 @@ const pmFitHitbox = job => {
         for (let k = 0; k < list.length; k++) kept.push({kind: list[k].kind, p: list[k].p.slice()});
         solutions.push({cost, error, shapes: kept});
     };
+    // Section 389: the search so far, for the editor's progress bar and the hitbox it shows while searching
+    let posted = 0;
+    let postedAt = 0;
+    let reached = 0;
+    const progress = (fraction, force) => {
+        if (!report) return;
+        reached = Math.max(reached, fraction); // never back (polish starts over when it finds a better set)
+        const now = Date.now();
+        if (!force && now - postedAt < 100) return;
+        postedAt = now;
+        report({fraction: reached, solutions: solutions.slice(posted)});
+        posted = solutions.length;
+    };
+    // The share of the job the level searches take (the rest: tidying, section 386), and of a level its first
+    // search and polish (the rest: the rounds; measured on the default penguin)
+    const SEARCH_SHARE = job.tidy ? 0.8 : 1;
+    const POLISH_SHARE = rounds ? 0.6 : 1;
+    const levelDone = (li, part) => SEARCH_SHARE * (li + part) / prices.length;
     const searchFrom = list => {
         for (let k = 0; k < list.length; k++) sweepNear(list, k);
         const value = search(list);
@@ -999,6 +1019,7 @@ const pmFitHitbox = job => {
         let shapes = [];
         let bestScore = search(shapes);
         record(shapes);
+        progress(levelDone(li, 0), li === 0);
         // the previous level's best set as a start too
         if (previous) {
             const warm = [];
@@ -1020,6 +1041,7 @@ const pmFitHitbox = job => {
                     shapes = trial;
                     k = -1;
                 }
+                progress(levelDone(li, POLISH_SHARE * (k + 1) / shapes.length));
             }
         }
         // Iterated local search (the thorough fit): change the best set a little, search again, keep it if better
@@ -1046,6 +1068,7 @@ const pmFitHitbox = job => {
                 bestScore = value;
                 shapes = trial;
             }
+            progress(levelDone(li, POLISH_SHARE + ((1 - POLISH_SHARE) * (round + 1) / rounds)));
         }
         previous = shapes;
     }
@@ -1065,6 +1088,7 @@ const pmFitHitbox = job => {
         for (let k = 0; k < s.shapes.length; k++) error += cornerError(s.shapes[k]);
         error /= perimeter * area;
         if (error < s.error) s.error = error;
+        progress(SEARCH_SHARE + ((1 - SEARCH_SHARE) * (j + 1) / order.length));
     }
     return {solutions};
 };
@@ -1120,11 +1144,12 @@ const pmPickHitbox = (solutions, level) => {
 };
 
 /**
- * Section 383: the source of a worker that runs pmFitHitbox on the jobs it is sent ({id, job} -> {id, result}).
+ * Section 383: the source of a worker that runs pmFitHitbox on the jobs it is sent ({id, job} -> {id, result};
+ * section 389: {id, progress} now and then before that).
  * @returns {string} the source
  */
 const pmFitHitboxWorkerSource = () => `const fit = (${pmFitHitbox});
-onmessage = e => postMessage({id: e.data.id, result: fit(e.data.job)});`;
+onmessage = e => postMessage({id: e.data.id, result: fit(e.data.job, progress => postMessage({id: e.data.id, progress}))});`;
 
 /**
  * Section 385: a hitbox's touching cost, 1 being the cheapest single shape (a triangle) and more costing more.
