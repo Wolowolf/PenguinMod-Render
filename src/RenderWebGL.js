@@ -476,12 +476,15 @@ class RenderWebGL extends EventEmitter {
      * This will be multiplied by the device's pixel ratio on high-DPI displays.
      * @param {int} pixelsWide The desired width in device-independent pixels.
      * @param {int} pixelsTall The desired height in device-independent pixels.
+     * @param {int} [devicePixelsWide] Exact width in screen pixels, when the caller knows it (section 412).
+     * @param {int} [devicePixelsTall] Exact height in screen pixels, when the caller knows it.
      */
-    resize (pixelsWide, pixelsTall) {
+    resize (pixelsWide, pixelsTall, devicePixelsWide, devicePixelsTall) {
         const {canvas} = this._gl;
         const pixelRatio = window.devicePixelRatio || 1;
-        const newWidth = pixelsWide * pixelRatio;
-        const newHeight = pixelsTall * pixelRatio;
+        // section 412: whole pixels (a fraction was cut off by the canvas and never equalled its size)
+        const newWidth = devicePixelsWide || Math.round(pixelsWide * pixelRatio);
+        const newHeight = devicePixelsTall || Math.round(pixelsTall * pixelRatio);
 
         // Certain operations, such as moving the color picker, call `resize` once per frame, even though the canvas
         // size doesn't change. To avoid unnecessary canvas updates, check that we *really* need to resize the canvas.
