@@ -12,11 +12,16 @@
 // gives each tile number the frame it shows, added to it before the tileset is read: set by the VM only when a frame
 // changes (setTileFrame), sent to the graphics card one texel each, read by the shader only while a frame is not 0.
 // Touching reads the same frames; reported tile numbers (pmTileAt, rays) stay the ones placed.
+// Section 425: solid tiles. The layer's isSolid(number) says which placed tile numbers are solid (all until the project
+// says otherwise): touching the map, rays and "move out of" (pmPush) see only solid tiles; touching a tile number
+// (RenderWebGL.pmTilesTouched) and colors see every tile.
 const twgl = require('twgl.js');
 
 const Skin = require('./Skin');
+const Hitbox = require('./pm-hitbox');
 
 const __tilesetPoint = twgl.v3.create();
+const __pushSquare = [0, 0, 0, 0, 0, 0, 0, 0];
 const NEAREST_INSET = 1e-3;
 const FRAMES_SIZE = 256;
 
@@ -48,6 +53,8 @@ class TilemapSkin extends Skin {
         /** Filled by pmVisibleChunks: each chunk on screen's index texture and model matrix. */
         this.pmChunkTextures = [];
         this.pmChunkMatrices = [];
+        /** Section 425: touching sees only solid tiles (RenderWebGL.pmTilesTouched turns it off for a moment). */
+        this.pmSolidOnly = true;
         // (u_tileIndex, the chunk's tiles, is set per chunk by the renderer)
         Object.assign(this._uniforms, {
             // tileset coordinates of the first tile's top left corner and the step to the next column and row
@@ -474,8 +481,8 @@ class TilemapSkin extends Skin {
         for (let step = 0; step < steps && t <= leave; step++) {
             const value = this._layer.tileAt(column + firstColumn, row + firstRow);
             const id = value & 0xffff;
-            // a whole square wherever a tile shows (section 424: its frame); the number placed is reported
-            if (id !== 0 && this.pmShownTile(id) <= count) {
+            // a whole square wherever a solid tile shows (section 424: its frame); the number placed is reported
+            if (this._solidTile(value, count)) {
                 if (!(t < hit[0])) return false;
                 let nx = -dx;
                 let ny = -dy;
@@ -517,14 +524,164 @@ class TilemapSkin extends Skin {
     }
 
     /**
+     * Section 425: whether a tile is a solid square for rays and "move out of": a solid tile number whose shown frame
+     * the tileset has.
+     * @param {int} value - the tile (number | turn << 16)
+     * @param {int} count - how many tiles the tileset has
+     * @returns {boolean} solid
+     */
+    _solidTile (value, count) {
+        const id = value & 0xffff;
+        return id !== 0 && this._layer.isSolid(id) && this.pmShownTile(id) <= count;
+    }
+
+    /**
+     * Section 425: the shortest moves that take polygons (a sprite's hitbox, stage coordinates) out of this map's solid
+     * tiles, each tile's square in turn, repeated (at most 8 times) while one still overlaps. A tile only pushes out
+     * through a side with no solid tile next to it (so a sprite slides along a floor or wall made of many tiles instead
+     * of catching on the seams between them), or any side when all four have one.
+     * @param {Drawable} drawable - the map's drawable, its CPU attributes up to date
+     * @param {Array<Array<number>>} mine - the polygons
+     * @returns {?object} null when no solid tile overlaps, else {x, y} the whole move and {firstX, firstY} the deepest
+     *     first one (as RenderWebGL.pmHitboxPush)
+     */
+    pmPush (drawable, mine) {
+        const bounds = this._bounds;
+        const tileset = this._tileset;
+        const skin = this.pmTilesetSkin();
+        if (bounds === null || tileset === null || skin === null || this._size[0] === 0) return null;
+        const [columns, rows] = this._grid(skin.size);
+        const count = columns * rows;
+        if (count === 0) return null;
+        const across = this._size[0] / tileset.width;
+        const down = this._size[1] / tileset.height;
+        // tile coordinates (u, v: columns and rows from the map's first chunk) of a stage point, as pmRay
+        const m = drawable._inverseMatrix;
+        const ux = -m[0] * across;
+        const uy = -m[4] * across;
+        const u0 = (0.5 - m[12]) * across;
+        const vx = m[1] * down;
+        const vy = m[5] * down;
+        const v0 = (m[13] + 0.5) * down;
+        const det = (ux * vy) - (uy * vx);
+        const lu = Math.sqrt((ux * ux) + (uy * uy));
+        const lv = Math.sqrt((vx * vx) + (vy * vy));
+        if (!(det !== 0 && Number.isFinite(det))) return null;
+        // the stage directions in which columns and rows grow (a turn and a scale: at right angles)
+        const aux = ux / lu;
+        const auy = uy / lu;
+        const avx = vx / lv;
+        const avy = vy / lv;
+        // the polygons' extent along both directions, unmoved, radius included
+        let minU = Infinity;
+        let maxU = -Infinity;
+        let minV = Infinity;
+        let maxV = -Infinity;
+        for (let i = 0; i < mine.length; i++) {
+            const p = mine[i];
+            const r = p.r || 0;
+            for (let k = 0; k < p.length; k += 2) {
+                const pu = (p[k] * aux) + (p[k + 1] * auy);
+                const pv = (p[k] * avx) + (p[k + 1] * avy);
+                if (pu - r < minU) minU = pu - r;
+                if (pu + r > maxU) maxU = pu + r;
+                if (pv - r < minV) minV = pv - r;
+                if (pv + r > maxV) maxV = pv + r;
+            }
+        }
+        const box = Hitbox.polygonsBox(mine);
+        const lastColumn = Math.round(across) - 1;
+        const lastRow = Math.round(down) - 1;
+        const firstColumn = bounds.x0 * this._layer.chunkSize;
+        const firstRow = bounds.y0 * this._layer.chunkSize;
+        const layer = this._layer;
+        const solid = (column, row) => this._solidTile(layer.tileAt(column + firstColumn, row + firstRow), count);
+        // a tile's square in stage coordinates, moved by -x, -y (the polygons stay where they are)
+        const square = __pushSquare;
+        const corner = (k, u, v, x, y) => {
+            square[k] = ((vy * (u - u0)) - (uy * (v - v0))) / det - x;
+            square[k + 1] = ((ux * (v - v0)) - (vx * (u - u0))) / det - y;
+        };
+        let x = 0;
+        let y = 0;
+        let first = null;
+        let firstDepth = 0;
+        for (let pass = 0; pass < 8; pass++) {
+            // the tiles under the moved polygons' box
+            let c0 = Infinity;
+            let c1 = -Infinity;
+            let r0 = Infinity;
+            let r1 = -Infinity;
+            for (let k = 0; k < 4; k++) {
+                const px = (k & 1 ? box[2] : box[0]) + x;
+                const py = (k & 2 ? box[3] : box[1]) + y;
+                const u = u0 + (ux * px) + (uy * py);
+                const v = v0 + (vx * px) + (vy * py);
+                c0 = Math.min(c0, u);
+                c1 = Math.max(c1, u);
+                r0 = Math.min(r0, v);
+                r1 = Math.max(r1, v);
+            }
+            c0 = Math.max(0, Math.floor(c0));
+            c1 = Math.min(lastColumn, Math.floor(c1));
+            r0 = Math.max(0, Math.floor(r0));
+            r1 = Math.min(lastRow, Math.floor(r1));
+            let moved = false;
+            for (let row = r0; row <= r1; row++) {
+                for (let column = c0; column <= c1; column++) {
+                    if (!solid(column, row)) continue;
+                    corner(0, column, row, x, y);
+                    corner(2, column + 1, row, x, y);
+                    corner(4, column + 1, row + 1, x, y);
+                    corner(6, column, row + 1, x, y);
+                    let overlaps = false;
+                    for (let i = 0; i < mine.length && !overlaps; i++) {
+                        overlaps = Hitbox.separation(mine[i], square) !== null;
+                    }
+                    if (!overlaps) continue;
+                    // how far to move along each direction to clear the square, through sides without a solid neighbour
+                    const su = (aux * x) + (auy * y);
+                    const sv = (avx * x) + (avy * y);
+                    const right = ((column + 1 - u0) / lu) - (minU + su);
+                    const left = (maxU + su) - ((column - u0) / lu);
+                    const below = ((row + 1 - v0) / lv) - (minV + sv);
+                    const above = (maxV + sv) - ((row - v0) / lv);
+                    const open = [!solid(column + 1, row), !solid(column - 1, row), !solid(column, row + 1),
+                        !solid(column, row - 1)];
+                    const all = !(open[0] || open[1] || open[2] || open[3]);
+                    let depth = Infinity;
+                    let dx = 0;
+                    let dy = 0;
+                    if ((all || open[0]) && right < depth) [depth, dx, dy] = [right, aux, auy];
+                    if ((all || open[1]) && left < depth) [depth, dx, dy] = [left, -aux, -auy];
+                    if ((all || open[2]) && below < depth) [depth, dx, dy] = [below, avx, avy];
+                    if ((all || open[3]) && above < depth) [depth, dx, dy] = [above, -avx, -avy];
+                    if (!(depth > 0 && depth < Infinity)) continue;
+                    x += dx * depth;
+                    y += dy * depth;
+                    moved = true;
+                    if (first === null || (pass === 0 && depth > firstDepth)) {
+                        first = [dx * depth, dy * depth];
+                        firstDepth = depth;
+                    }
+                }
+            }
+            if (!moved) break;
+        }
+        if (first === null) return null;
+        return {x, y, firstX: first[0], firstY: first[1]};
+    }
+
+    /**
      * @param {twgl.v3} vec - a point in this skin's texture coordinates
      * @param {twgl.v3} dst - gets the same point in the tileset's texture coordinates
+     * @param {boolean} solidOnly - section 425: only a solid tile counts
      * @returns {?Skin} the tileset's skin; null when no tile pixel is there
      */
-    _tilesetPoint (vec, dst) {
+    _tilesetPoint (vec, dst, solidOnly) {
         const value = this.pmTileAt(vec);
         const placed = value & 0xffff;
-        if (placed === 0) return null;
+        if (placed === 0 || (solidOnly && !this._layer.isSolid(placed))) return null;
         const id = this.pmShownTile(placed);
         const skin = this.pmTilesetSkin();
         if (!skin) return null;
@@ -553,17 +710,17 @@ class TilemapSkin extends Skin {
     }
 
     isTouchingNearest (vec) {
-        const skin = this._tilesetPoint(vec, __tilesetPoint);
+        const skin = this._tilesetPoint(vec, __tilesetPoint, this.pmSolidOnly);
         return skin ? !!skin.isTouchingNearest(__tilesetPoint) : false;
     }
 
     isTouchingLinear (vec) {
-        const skin = this._tilesetPoint(vec, __tilesetPoint);
+        const skin = this._tilesetPoint(vec, __tilesetPoint, this.pmSolidOnly);
         return skin ? !!skin.isTouchingLinear(__tilesetPoint) : false;
     }
 
     _colorAt (vec, dst, linear) {
-        const skin = this._tilesetPoint(vec, __tilesetPoint);
+        const skin = this._tilesetPoint(vec, __tilesetPoint, false);
         if (!skin) {
             dst[0] = dst[1] = dst[2] = dst[3] = 0;
             return dst;

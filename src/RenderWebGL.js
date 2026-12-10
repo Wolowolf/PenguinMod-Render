@@ -1134,16 +1134,38 @@ class RenderWebGL extends EventEmitter {
         const skin = map.skin;
         const found = new Set();
         const point = __isTouchingDrawablesPoint;
-        for (let x = bounds.left; x <= bounds.right; x++) {
-            point[0] = x;
-            for (let y = bounds.bottom; y <= bounds.top; y++) {
-                point[1] = y;
-                if (!touching(point) || !map.isTouching(point)) continue;
-                const id = skin.pmTileAt(Drawable.pmLocalPosition(map, point)) & 0xffff;
-                if (id !== 0) found.add(id);
+        // section 425: every tile counts here, solid or not
+        skin.pmSolidOnly = false;
+        try {
+            for (let x = bounds.left; x <= bounds.right; x++) {
+                point[0] = x;
+                for (let y = bounds.bottom; y <= bounds.top; y++) {
+                    point[1] = y;
+                    if (!touching(point) || !map.isTouching(point)) continue;
+                    const id = skin.pmTileAt(Drawable.pmLocalPosition(map, point)) & 0xffff;
+                    if (id !== 0) found.add(id);
+                }
             }
+        } finally {
+            skin.pmSolidOnly = true;
         }
         return [...found];
+    }
+
+    /**
+     * Desktop fork (section 425): "move out of tilemap" and "side of tilemap": the shortest moves that take a
+     * drawable's hitbox out of a tilemap's solid tiles (pm-tilemap.js pmPush).
+     * @param {int} drawableID - the asker (a costume with its hitbox on)
+     * @param {int} mapDrawableID - the tilemap's drawable
+     * @returns {?object} null when not in a solid tile, else as pmHitboxPush
+     */
+    pmTilemapPush (drawableID, mapDrawableID) {
+        const map = this._allDrawables[mapDrawableID];
+        if (!map || !map._visible || !map.skin || !map.skin.pmTilemap) return null;
+        const mine = this._pmLiveHitbox(drawableID);
+        if (mine === null) return null;
+        map.updateCPURenderAttributes();
+        return map.skin.pmPush(map, mine);
     }
 
     /**
