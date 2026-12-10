@@ -313,6 +313,40 @@ const shapeBox = p => {
 };
 
 /**
+ * Section 422: the bounding box of a drawable's shapes, radius included, [left, bottom, right, top]; kept on the array
+ * (a drawable's stage-space shapes are a new array whenever it moves, so it never goes stale).
+ * @param {Array<Array<number>>} polygons - shapes, at least one
+ * @returns {Array<number>} the box
+ */
+const polygonsBox = polygons => {
+    let box = polygons._pmBox;
+    if (box) return box;
+    box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < polygons.length; i++) {
+        const b = shapeBox(polygons[i]);
+        if (b[0] < box[0]) box[0] = b[0];
+        if (b[1] < box[1]) box[1] = b[1];
+        if (b[2] > box[2]) box[2] = b[2];
+        if (b[3] > box[3]) box[3] = b[3];
+    }
+    Object.defineProperty(polygons, '_pmBox', {value: box});
+    return box;
+};
+
+/**
+ * Section 422: the gap between two boxes (0 when they meet or overlap): never more than the gap between what they
+ * hold.
+ * @param {Array<number>} a - box [left, bottom, right, top]
+ * @param {Array<number>} b - box
+ * @returns {number} the distance
+ */
+const boxesGap = (a, b) => {
+    const dx = Math.max(0, b[0] - a[2], a[0] - b[2]);
+    const dy = Math.max(0, b[1] - a[3], a[1] - b[3]);
+    return Math.sqrt((dx * dx) + (dy * dy));
+};
+
+/**
  * Section 383: whether two shapes are certainly apart, cheaply, with exactly the answer separation() would give
  * (null): bounding boxes that do not overlap (shapes that at most meet never overlap by more than EPSILON), or for
  * rounded shapes the cores' distance worked out as nearestPoints does it, without its arrays. False means "ask
@@ -832,12 +866,15 @@ const overlapPoint = (a, b) => {
 
 module.exports = {
     CIRCLE_SIDES,
+    EPSILON,
     convexHull,
     rounded,
     roundedToPolygon,
     nearestPoints,
     shapesToPolygons,
     polygonsOverlap,
+    polygonsBox,
+    boxesGap,
     pointInPolygons,
     rayPolygons,
     polygonsTouchRect,

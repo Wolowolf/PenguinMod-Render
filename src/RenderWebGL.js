@@ -327,6 +327,10 @@ class RenderWebGL extends EventEmitter {
         this._touchingLog = null;
         this._touchingDrawableChanges = 0;
         this.pmNoTouchingGrid = false;
+        // Section 422: box gaps for "distance to hitbox", reused; pmNoHitboxBoxes turns section 422 off (the earlier
+        // path, for comparing)
+        this._pmGaps = new Float64Array(0);
+        this.pmNoHitboxBoxes = false;
         // Desktop fork (section 420): rays (pmRaycast): the ray being cast, its grid test, the sprite layer's list
         this._pmRay = null;
         this._pmRayGrid = null;
@@ -1694,7 +1698,14 @@ class RenderWebGL extends EventEmitter {
      * @returns {boolean} True if the Drawable is touching one of candidateIDs.
      */
     isTouchingDrawables (drawableID, candidateIDs = this._drawList) {
-        let candidates = this._cachedCandidatesTouching(drawableID, candidateIDs) || this._candidatesTouching(
+        // Section 422: an asker touching by its hitbox, with a list large enough for a touching grid
+        const useGrid = candidateIDs.length >= GRID_MIN_CANDIDATES && !this.pmNoTouchingGrid &&
+            !this.pmNoHitboxBoxes && usesHitbox(this._allDrawables[drawableID]);
+        if (useGrid) {
+            const answer = this._gridHitboxTouching(drawableID, candidateIDs);
+            if (answer !== null) return answer;
+        }
+        let candidates = this._cachedCandidatesTouching(drawableID, candidateIDs, useGrid) || this._candidatesTouching(
             drawableID,
             // even if passed an invisible drawable, we will NEVER touch it!
             candidateIDs.filter(id => this._allDrawables[id]._visible)
@@ -2276,22 +2287,10 @@ class RenderWebGL extends EventEmitter {
         if (!usesHitbox(drawable)) return drawable.getFastBounds(result);
         const polygons = drawable.pmHitPolygons();
         if (polygons.length === 0) return drawable.getFastBounds(result);
-        let left = Infinity;
-        let right = -Infinity;
-        let bottom = Infinity;
-        let top = -Infinity;
-        for (let p = 0; p < polygons.length; p++) {
-            const polygon = polygons[p];
-            const r = polygon.r || 0; // section 380: a rounded shape reaches its radius past its core
-            for (let i = 0; i < polygon.length; i += 2) {
-                if (polygon[i] - r < left) left = polygon[i] - r;
-                if (polygon[i] + r > right) right = polygon[i] + r;
-                if (polygon[i + 1] - r < bottom) bottom = polygon[i + 1] - r;
-                if (polygon[i + 1] + r > top) top = polygon[i + 1] + r;
-            }
-        }
+        // Section 380: a rounded shape reaches its radius past its core (polygonsBox counts it)
+        const box = Hitbox.polygonsBox(polygons);
         result = result || new Rectangle();
-        result.initFromBounds(left, right, bottom, top);
+        result.initFromBounds(box[0], box[2], box[1], box[3]);
         return result;
     }
 
@@ -2534,10 +2533,24 @@ class RenderWebGL extends EventEmitter {
     pmHitboxDistance (drawableID, candidateIDs, point) {
         const mine = this._pmLiveHitbox(drawableID);
         if (mine === null) return Infinity;
-        let best = Infinity;
         const others = this._pmOtherHitboxes(drawableID, candidateIDs, point);
-        for (let i = 0; i < others.length && best > 0; i++) {
-            best = Math.min(best, Hitbox.polygonsDistance(mine, others[i]));
+        const count = others.length;
+        if (count === 0) return Infinity;
+        // Section 422: shapes are never nearer than their boxes, so the nearest box is measured first and then only
+        // the hitboxes whose box is nearer than the best so far (EPSILON covers the rounding of both)
+        const mineBox = Hitbox.polygonsBox(mine);
+        let gaps = this._pmGaps;
+        if (gaps.length < count) gaps = this._pmGaps = new Float64Array(count * 2);
+        let first = 0;
+        for (let i = 0; i < count; i++) {
+            gaps[i] = Hitbox.boxesGap(mineBox, Hitbox.polygonsBox(others[i]));
+            if (gaps[i] < gaps[first]) first = i;
+        }
+        let best = Hitbox.polygonsDistance(mine, others[first]);
+        for (let i = 0; i < count && best > 0; i++) {
+            if (i !== first && (gaps[i] < best + Hitbox.EPSILON || this.pmNoHitboxBoxes)) {
+                best = Math.min(best, Hitbox.polygonsDistance(mine, others[i]));
+            }
         }
         return best;
     }
@@ -2557,9 +2570,18 @@ class RenderWebGL extends EventEmitter {
         let x = 0;
         let y = 0;
         let first = null;
+        // Section 422: a hitbox whose box is apart from the asker's (moved so far) can't overlap it; EPSILON covers
+        // the rounding of the move
+        const mineBox = Hitbox.polygonsBox(mine);
+        const margin = Hitbox.EPSILON;
         for (let pass = 0; pass < 8; pass++) {
             let moved = false;
             for (let i = 0; i < others.length; i++) {
+                const box = Hitbox.polygonsBox(others[i]);
+                if (!this.pmNoHitboxBoxes && (
+                    mineBox[2] + x + margin <= box[0] || box[2] + margin <= mineBox[0] + x ||
+                    mineBox[3] + y + margin <= box[1] || box[3] + margin <= mineBox[1] + y
+                )) continue;
                 const s = Hitbox.deepestSeparation(mine, others[i], x, y);
                 if (s === null) continue;
                 if (first === null || (pass === 0 && s[2] > first[2])) first = s;
@@ -2773,9 +2795,9 @@ class RenderWebGL extends EventEmitter {
      * candidateIDs), or null when no table can be used.
      * @private
      */
-    _cachedCandidatesTouching (drawableID, candidateIDs) {
+    _cachedCandidatesTouching (drawableID, candidateIDs, gridAsked) {
         if (candidateIDs.length < 8) return null;
-        if (candidateIDs.length >= GRID_MIN_CANDIDATES && !this.pmNoTouchingGrid) {
+        if (!gridAsked && candidateIDs.length >= GRID_MIN_CANDIDATES && !this.pmNoTouchingGrid) {
             const result = this._gridCandidatesTouching(drawableID, candidateIDs);
             if (result !== null) return result;
         }
@@ -2892,6 +2914,41 @@ class RenderWebGL extends EventEmitter {
             result.push({id, drawable, intersection: Rectangle.intersect(bounds, grid.rects[i])});
         }
         return result;
+    }
+
+    /**
+     * Section 422: "touching?" for an asker touching by its hitbox, in a touching grid: hitboxes are compared while the
+     * grid is walked, and the walk stops at the first overlap, with no list, order or overlap boxes made. A grid holds
+     * only costumes, which touch by their hitboxes, so no pixel loop is left (a candidate that doesn't gives null).
+     * @param {int} drawableID - the asker, a costume.
+     * @param {Array<int>} candidateIDs - Candidates for touching query, visible or not.
+     * @return {?boolean} the answer, or null when the grid can't be used (the grid was asked: don't ask it again).
+     * @private
+     */
+    _gridHitboxTouching (drawableID, candidateIDs) {
+        const grid = this._askTouchingGrid(candidateIDs);
+        if (grid === null) return null;
+        const drawable = this._allDrawables[drawableID];
+        // As isTouchingDrawables: an invisible asker or one with its hitbox off touches nothing
+        if (!drawable._visible || drawable.pmHitboxOff) return false;
+        const bounds = this._touchingBounds(drawableID);
+        if (bounds === null) return false;
+        if (!this._readyTouchingGrid(grid, candidateIDs)) return null;
+        const polygons = drawable.pmHitPolygons();
+        if (polygons.length === 0) return false;
+        const allowPrivate = this.allowPrivateSkinAccess;
+        let other = false;
+        const touching = grid.some(bounds, i => {
+            const candidate = grid.drawables[i];
+            if (grid.ids[i] === drawableID || !candidate._visible) return false;
+            if (!allowPrivate && candidate.skin.private) return false;
+            if (!usesHitbox(candidate)) {
+                other = true;
+                return false;
+            }
+            return !candidate.pmHitboxOff && Hitbox.polygonsOverlap(polygons, candidate.pmHitPolygons());
+        });
+        return touching || !other ? touching : null;
     }
 
     /**
@@ -3053,6 +3110,30 @@ class RenderWebGL extends EventEmitter {
      */
     _getTouchingCandidateBounds (drawable) {
         const skin = drawable.skin;
+        // Section 422: a costume touches by its hitbox (touchTest reads its shapes, also in the pixel loop), so its
+        // box comes from its shapes alone: no silhouette is made or updated for it, and its box stays valid while
+        // its shapes are the same array
+        if ((skin.constructor === SVGSkin || skin.constructor === BitmapSkin) && !this.pmNoHitboxBoxes) {
+            const polygons = drawable.pmHitPolygons();
+            if (polygons.length > 0) {
+                if (
+                    drawable._touchingCacheEpoch !== this._touchingEpoch ||
+                    drawable._touchingCachePolygons !== polygons
+                ) {
+                    const box = Hitbox.polygonsBox(polygons);
+                    drawable._touchingCacheBounds.initFromBounds(box[0], box[2], box[1], box[3]);
+                    drawable._touchingCacheBounds.snapToInt();
+                    drawable._touchingCacheEpoch = this._touchingEpoch;
+                    drawable._touchingCachePolygons = polygons;
+                }
+                return drawable._touchingCacheBounds;
+            }
+        }
+        if (drawable._touchingCachePolygons !== null) {
+            // Its box came from shapes it no longer has: work it out again below
+            drawable._touchingCachePolygons = null;
+            drawable._touchingCacheEpoch = -1;
+        }
         if (
             drawable._touchingCacheEpoch !== this._touchingEpoch ||
             (skin.constructor !== SVGSkin && skin.constructor !== BitmapSkin) ||

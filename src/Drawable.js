@@ -145,6 +145,8 @@ class Drawable {
         this._touchingCacheBounds = new Rectangle();
         this._touchingCacheSilhouette = null;
         this._touchingCacheSilhouetteCount = -1;
+        // Section 422: the shapes the box above came from, null when it came from the silhouette
+        this._touchingCachePolygons = null;
 
         // Desktop fork (section 373): this drawable's hitbox polygons in stage space (pmHitPolygons), made again after
         // any change of transform, outline or skin; pmHitboxOff: the "hitbox off" block (touches nothing).

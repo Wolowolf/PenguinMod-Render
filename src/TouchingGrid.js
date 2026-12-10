@@ -45,6 +45,12 @@ class TouchingGrid {
         this.stamps = new Uint32Array(0);
         this.stamp = 0;
         this.hits = [];
+        this._collect = i => {
+            this.hits.push(i);
+            return false;
+        };
+        // Whether the last walk gave the candidates in list order (see some)
+        this._inOrder = false;
     }
 
     /**
@@ -219,6 +225,19 @@ class TouchingGrid {
     query (bounds) {
         const hits = this.hits;
         hits.length = 0;
+        this.some(bounds, this._collect);
+        if (!this._inOrder && hits.length > 1) hits.sort((a, b) => a - b);
+        return hits;
+    }
+
+    /**
+     * Section 422: visit the placed candidates whose bounds intersect some bounds, each once, in no set order, until
+     * the visit answers true.
+     * @param {Rectangle} bounds - the asker's bounds.
+     * @param {function(int): boolean} visit - gets a candidate's index; true stops the walk.
+     * @return {boolean} true if a visit stopped it.
+     */
+    some (bounds, visit) {
         const {rects, stamps} = this;
         const size = this.size;
         const x0 = toCell(bounds.left, size);
@@ -234,11 +253,13 @@ class TouchingGrid {
         }
         if (visits >= this.length) {
             // Packed together, or a very large asker: comparing them all, in order, is quicker.
+            this._inOrder = true;
             for (let i = 0; i < this.length; i++) {
-                if (rects[i] !== null && bounds.intersects(rects[i])) hits.push(i);
+                if (rects[i] !== null && bounds.intersects(rects[i]) && visit(i)) return true;
             }
-            return hits;
+            return false;
         }
+        this._inOrder = false;
         const stamp = ++this.stamp;
         for (let y = y0; y <= y1; y++) {
             for (let x = x0; x <= x1; x++) {
@@ -248,17 +269,16 @@ class TouchingGrid {
                     const i = cell[c];
                     if (stamps[i] !== stamp) {
                         stamps[i] = stamp;
-                        if (bounds.intersects(rects[i])) hits.push(i);
+                        if (bounds.intersects(rects[i]) && visit(i)) return true;
                     }
                 }
             }
         }
         for (let c = 0; c < this.big.length; c++) {
             const i = this.big[c];
-            if (bounds.intersects(rects[i])) hits.push(i);
+            if (bounds.intersects(rects[i]) && visit(i)) return true;
         }
-        if (hits.length > 1) hits.sort((a, b) => a - b);
-        return hits;
+        return false;
     }
 
     /**
