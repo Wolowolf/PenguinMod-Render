@@ -155,6 +155,10 @@ class Drawable {
         this.pmHitboxOff = false;
         // Section 379: the automatic hitbox (its fitted shapes, section 381, costume units), made again with the hull
         this._pmTrace = null;
+        // Section 427: fixed to the screen (RenderWebGL.pmSetDrawableFixed): its position, size and direction are
+        // screen coordinates; while the camera is moved, its matrix gets the camera's inverse in front
+        // (_calculateTransform), so it is drawn and touched where it shows.
+        this._pmFixed = false;
 
         this._skinWasAltered = this._skinWasAltered.bind(this);
 
@@ -447,11 +451,14 @@ class Drawable {
 
     /**
      * check drawable is in viewport
-     * @param {number} halfNativeSizeX viewport width
-     * @param {number} halfNativeSizeY viewport height
+     * Section 427: the box seen, in the coordinates of the drawable's position (the stage's, or the camera's view)
+     * @param {number} left left edge
+     * @param {number} right right edge
+     * @param {number} bottom bottom edge
+     * @param {number} top top edge
      * @returns {boolean} Is it in viewport
      */
-    inViewport (halfNativeSizeX, halfNativeSizeY) {
+    inViewport (left, right, bottom, top) {
         // position of this texture
         const positionX = ~~(this._position[0] + 0.5 - this._rotationAdjusted[0]);
         const positionY = ~~(this._position[1] + 0.5 - this._rotationAdjusted[1]);
@@ -471,10 +478,10 @@ class Drawable {
         // Y-axis is reversed
         const rightBottomY = positionY - halfSizeY - maxHalfSize;
 
-        if (rightBottomX < -halfNativeSizeX || rightBottomY > halfNativeSizeY) {
+        if (rightBottomX < left || rightBottomY > top) {
             return false;
         }
-        if (leftTopX > halfNativeSizeX || leftTopY < -halfNativeSizeY) {
+        if (leftTopX > right || leftTopY < bottom) {
             return false;
         }
         return true;
@@ -620,6 +627,25 @@ class Drawable {
         modelMatrix[13] = (rotation01 * adjusted0) + (rotation11 * adjusted1) + position1;
         // modelMatrix[14] = 0;
         // modelMatrix[15] = 1;
+
+        // Section 427: fixed to the screen while the camera is moved: from the screen into the world
+        if (this._pmFixed) {
+            const v = this._renderer._pmViewInverse;
+            if (v !== null) {
+                const m0 = modelMatrix[0];
+                const m1 = modelMatrix[1];
+                const m4 = modelMatrix[4];
+                const m5 = modelMatrix[5];
+                const m12 = modelMatrix[12];
+                const m13 = modelMatrix[13];
+                modelMatrix[0] = (v[0] * m0) + (v[2] * m1);
+                modelMatrix[1] = (v[1] * m0) + (v[3] * m1);
+                modelMatrix[4] = (v[0] * m4) + (v[2] * m5);
+                modelMatrix[5] = (v[1] * m4) + (v[3] * m5);
+                modelMatrix[12] = (v[0] * m12) + (v[2] * m13) + v[4];
+                modelMatrix[13] = (v[1] * m12) + (v[3] * m13) + v[5];
+            }
+        }
 
         this._transformDirty = false;
     }

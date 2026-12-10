@@ -597,16 +597,6 @@ class PenSkin extends Skin {
             this._silhouetteDirty = false;
         }
     }
-
-    updatePenPointOffset (x, y, scale, rot) {
-        for (let idx = 0; idx < 4 * 6; idx += 4) {
-            this.a_cameraOffset[idx + 0] = x;
-            this.a_cameraOffset[idx + 1] = y;
-            this.a_cameraOffset[idx + 2] = scale;
-            this.a_cameraOffset[idx + 3] = rot;
-        }
-        this._silhouetteDirty = true;
-    }
 }
 
 module.exports = PenSkin;

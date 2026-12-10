@@ -94,7 +94,8 @@ const touchTest = drawable => {
 };
 
 const __candidatesBounds = new Rectangle();
-const __fenceBounds = new Rectangle();
+// Section 427: pmIsWellInside's matrix through the camera
+const __screenMatrix = new Float64Array(16);
 const __noTransform = [0, 0];
 
 /**
@@ -122,7 +123,6 @@ const MAX_EXTRACTED_DRAWABLE_DIMENSION = 2048;
  * onscreen around the edge of the staging area.
  * @type {number}
  */
-const FENCE_WIDTH = 15;
 
 // Loading text wrapper takes a while because of some of its dependencies, so only do so when needed.
 let _TextWrapper;
@@ -269,6 +269,22 @@ class RenderWebGL extends EventEmitter {
         /** @type {module:twgl/m4.Mat4} */
         this._projection = twgl.m4.identity();
 
+        // Desktop fork (section 427): the camera (pmSetCamera). Drawables keep world coordinates; the camera is one
+        // matrix in front of the stage's projection, so moving it changes no drawable. All null while the camera is
+        // at x 0, y 0, zoom 100 %, direction 90: then everything works as without a camera.
+        /** [x, y, zoom %, direction] */
+        this._pmCamera = [0, 0, 100, 90];
+        /** world -> screen, [a, b, c, d, e, f]: screen x = a x + c y + e, screen y = b x + d y + f */
+        this._pmView = null;
+        /** screen -> world, the same form */
+        this._pmViewInverse = null;
+        /** the stage's projection times the view */
+        this._pmViewProjection = null;
+        /** [left, right, bottom, top]: the world box the stage shows */
+        this._pmViewBox = null;
+        /** IDs of the drawables fixed to the screen (pmSetDrawableFixed) */
+        this._pmFixedDrawables = new Set();
+
         /** @type {ShaderManager} */
         this._shaderManager = new ShaderManager(gl);
 
@@ -307,8 +323,6 @@ class RenderWebGL extends EventEmitter {
         };
 
         this.useHighQualityRender = true;
-
-        this.offscreenTouching = false;
 
         // Touching cache: each Drawable keeps its bounds as a touching candidate (and skips preparing its skin for
         // CPU pixel tests again) while its _touchingCacheEpoch equals this number. It goes up at every draw() call
@@ -596,6 +610,7 @@ class RenderWebGL extends EventEmitter {
 
         // swap yBottom & yTop to fit Scratch convention of +y=up
         this._projection = twgl.m4.ortho(xLeft, xRight, yBottom, yTop, -1, 1);
+        this._pmUpdateView(); // section 427
 
         this._setNativeSize(Math.abs(xRight - xLeft), Math.abs(yBottom - yTop));
     }
@@ -1370,6 +1385,7 @@ class RenderWebGL extends EventEmitter {
         const drawable = this._allDrawables[drawableID];
         drawable.dispose();
         delete this._allDrawables[drawableID];
+        this._pmFixedDrawables.delete(drawableID); // section 427
 
         const currentLayerGroup = this._layerGroups[group];
         const endIndex = this._endIndexForKnownLayerGroup(currentLayerGroup);
@@ -1528,11 +1544,13 @@ class RenderWebGL extends EventEmitter {
             this._drawThese(
                 this._drawList,
                 ShaderManager.DRAW_MODE.default,
-                this._projection,
+                this._pmViewProjection || this._projection, // section 427: through the camera
                 {
                     framebufferWidth: gl.canvas.width,
                     framebufferHeight: gl.canvas.height,
                     skipPrivateSkins: snapshotRequested,
+                    pmCullBox: this._pmViewBox,
+                    pmZoom: this._pmCamera[2] / 100,
                     drawModes: this.xrEnabled ? null : {
                         toCanvas: true, width: gl.canvas.width, height: gl.canvas.height, flipY: false
                     }
@@ -1573,11 +1591,13 @@ class RenderWebGL extends EventEmitter {
             this._drawThese(
                 this._drawList,
                 ShaderManager.DRAW_MODE.default,
-                projection1,
+                this._pmViewed(projection1),
                 {
                     framebufferWidth: width,
                     framebufferHeight: height,
-                    skipPrivateSkins: snapshotRequested
+                    skipPrivateSkins: snapshotRequested,
+                    pmCullBox: this._pmViewBox,
+                    pmZoom: this._pmCamera[2] / 100
                 }
             );
             // draw right eye
@@ -1585,11 +1605,13 @@ class RenderWebGL extends EventEmitter {
             this._drawThese(
                 this._drawList,
                 ShaderManager.DRAW_MODE.default,
-                projection2,
+                this._pmViewed(projection2),
                 {
                     framebufferWidth: width,
                     framebufferHeight: height,
-                    skipPrivateSkins: snapshotRequested
+                    skipPrivateSkins: snapshotRequested,
+                    pmCullBox: this._pmViewBox,
+                    pmZoom: this._pmCamera[2] / 100
                 }
             );
             gl.disable(gl.SCISSOR_TEST);
@@ -1654,7 +1676,18 @@ class RenderWebGL extends EventEmitter {
         if (this._debugCanvas || drawable.needsConvexHullPoints()) return false;
         if (drawable._transformDirty) drawable._calculateTransform();
         // The same maths as Rectangle.initFromModelMatrix, without making a Rectangle
-        const m = drawable._uniforms.u_modelMatrix;
+        let m = drawable._uniforms.u_modelMatrix;
+        const v = this._pmView;
+        if (v !== null) { // section 427: on the screen
+            m = __screenMatrix;
+            const w = drawable._uniforms.u_modelMatrix;
+            m[0] = (v[0] * w[0]) + (v[2] * w[1]);
+            m[1] = (v[1] * w[0]) + (v[3] * w[1]);
+            m[4] = (v[0] * w[4]) + (v[2] * w[5]);
+            m[5] = (v[1] * w[4]) + (v[3] * w[5]);
+            m[12] = (v[0] * w[12]) + (v[2] * w[13]) + v[4];
+            m[13] = (v[1] * w[12]) + (v[3] * w[13]) + v[5];
+        }
         const x = Math.abs(0.5 * m[0]) + Math.abs(0.5 * m[4]);
         const y = Math.abs(0.5 * m[1]) + Math.abs(0.5 * m[5]);
         return m[12] - x > 1 - halfWidth && m[12] + x < halfWidth - 1 &&
@@ -1912,6 +1945,20 @@ class RenderWebGL extends EventEmitter {
         const yOfs = height % 2 ? 0 : -0.5;
 
         const bounds = new Rectangle();
+        // Section 427: through the camera, the point under the pointer in the world, exactly (the pixel loops then
+        // test that point itself), the area scaled by the zoom
+        const v = this._pmViewInverse;
+        if (v !== null) {
+            const sx = this._xLeft + (centerX * clientToScratchX);
+            const sy = this._yTop - (centerY * clientToScratchY);
+            const wx = (v[0] * sx) + (v[2] * sy) + v[4];
+            const wy = (v[1] * sx) + (v[3] * sy) + v[5];
+            const zoom = this._pmCamera[2] / 100;
+            const halfWidth = (width - 1) / 2 / zoom;
+            const halfHeight = (height - 1) / 2 / zoom;
+            bounds.initFromBounds(wx - halfWidth, wx + halfWidth, wy - halfHeight, wy + halfHeight);
+            return bounds;
+        }
         bounds.initFromBounds(
             Math.floor(this._xLeft + x + xOfs),
             Math.floor(this._xLeft + x + xOfs + width - 1),
@@ -2093,7 +2140,8 @@ class RenderWebGL extends EventEmitter {
         const nativeCenterX = this._nativeSize[0] * 0.5;
         const nativeCenterY = this._nativeSize[1] * 0.5;
 
-        const scratchBounds = drawable.getFastBounds();
+        // section 427: on the screen, through the camera
+        const scratchBounds = this._pmScreenFastBounds(drawable);
 
         const canvas = this.canvas;
         // Ratio of the screen-space scale of the stage's canvas to the "native size" of the stage
@@ -2148,11 +2196,11 @@ class RenderWebGL extends EventEmitter {
             // Limit size of viewport to the bounds around the target Drawable,
             // and create the projection matrix for the draw.
             gl.viewport(0, 0, clampedWidth, clampedHeight);
-            const projection = twgl.m4.ortho(
+            const projection = this._pmViewed(twgl.m4.ortho(
                 scratchBounds.left, scratchBounds.right,
                 scratchBounds.top, scratchBounds.bottom,
                 -1, 1
-            );
+            ));
 
             gl.clearColor(0, 0, 0, 0);
             gl.clear(gl.COLOR_BUFFER_BIT);
@@ -2167,7 +2215,9 @@ class RenderWebGL extends EventEmitter {
                     // We're doing this in screen-space, so the framebuffer dimensions should be those of the canvas in
                     // screen-space. This is used to ensure SVG skins are rendered at the proper resolution.
                     framebufferWidth: canvas.width,
-                    framebufferHeight: canvas.height
+                    framebufferHeight: canvas.height,
+                    pmCullBox: this._pmViewBox,
+                    pmZoom: this._pmCamera[2] / 100
                 }
             );
 
@@ -2237,16 +2287,18 @@ class RenderWebGL extends EventEmitter {
         const pickY = bounds.top - scratchY;
 
         gl.viewport(0, 0, bounds.width, bounds.height);
-        const projection = twgl.m4.ortho(
+        // section 427: what the stage shows there, through the camera
+        const projection = this._pmViewed(twgl.m4.ortho(
             bounds.left, bounds.right,
             bounds.top, bounds.bottom,
             -1, 1
-        );
+        ));
 
         gl.clearColor(...this._backgroundColor4f);
         gl.clear(gl.COLOR_BUFFER_BIT);
         this._drawThese(
-            this._drawList, ShaderManager.DRAW_MODE.default, projection
+            this._drawList, ShaderManager.DRAW_MODE.default, projection,
+            {pmCullBox: this._pmViewBox, pmZoom: this._pmCamera[2] / 100}
         );
 
         const data = new Uint8Array(Math.floor(bounds.width * bounds.height * 4));
@@ -2292,11 +2344,6 @@ class RenderWebGL extends EventEmitter {
         if (!drawable.skin || !drawable.skin.getTexture([100, 100])) return null;
 
         const bounds = this._pmTouchingBoundsOf(drawable);
-
-        // Limit queries to the stage size.
-        if (!this.offscreenTouching) {
-            bounds.clamp(this._xLeft, this._xRight, this._yBottom, this._yTop);
-        }
 
         // Use integer coordinates for queries - weird things happen
         // when you provide float width/heights to gl.viewport and projection.
@@ -2486,6 +2533,211 @@ class RenderWebGL extends EventEmitter {
      * @param {int} drawableID - the drawable
      * @param {boolean} off - true: touches nothing
      */
+    /**
+     * Desktop fork (section 427): move the camera. One matrix in front of the stage's projection: no drawable
+     * changes, except those fixed to the screen (a few: interface sprites, the backdrop, bubbles), which get the
+     * camera's inverse in front of their own matrix. A zoom of 0 or less is taken as 1 %.
+     * @param {number} x - the world x at the middle of the stage
+     * @param {number} y - the world y at the middle of the stage
+     * @param {number} zoom - in %, 100 = world units are stage units
+     * @param {number} direction - like a sprite's: 90 = upright, 180 = turned a quarter to the right
+     */
+    pmSetCamera (x, y, zoom, direction) {
+        if (!(zoom > 0)) zoom = 1;
+        const cam = this._pmCamera;
+        if (cam[0] === x && cam[1] === y && cam[2] === zoom && cam[3] === direction) return;
+        cam[0] = x;
+        cam[1] = y;
+        cam[2] = zoom;
+        cam[3] = direction;
+        this._pmUpdateView();
+        for (const id of this._pmFixedDrawables) this._allDrawables[id].setTransformDirty();
+        this.dirty = true;
+    }
+
+    /**
+     * Section 427: make the view matrices again from the camera and the stage size.
+     */
+    _pmUpdateView () {
+        const [x, y, zoom, direction] = this._pmCamera;
+        if (x === 0 && y === 0 && zoom === 100 && direction === 90) {
+            this._pmView = this._pmViewInverse = this._pmViewProjection = this._pmViewBox = null;
+            return;
+        }
+        const s = zoom / 100;
+        // turned like a sprite: a camera turned right shows the world turned left; exact at multiples of 90
+        const turn = (((direction - 90) % 360) + 360) % 360;
+        const radians = turn * Math.PI / 180;
+        const cos = turn === 0 ? 1 : turn === 90 ? 0 : turn === 180 ? -1 : turn === 270 ? 0 : Math.cos(radians);
+        const sin = turn === 0 ? 0 : turn === 90 ? 1 : turn === 180 ? 0 : turn === 270 ? -1 : Math.sin(radians);
+        const a = s * cos;
+        const b = s * sin;
+        const view = this._pmView || (this._pmView = new Float64Array(6));
+        view[0] = a;
+        view[1] = b;
+        view[2] = -b;
+        view[3] = a;
+        view[4] = -((a * x) - (b * y));
+        view[5] = -((b * x) + (a * y));
+        const inverse = this._pmViewInverse || (this._pmViewInverse = new Float64Array(6));
+        inverse[0] = cos / s;
+        inverse[1] = -sin / s;
+        inverse[2] = sin / s;
+        inverse[3] = cos / s;
+        inverse[4] = x;
+        inverse[5] = y;
+        if (this._pmViewProjection === null) this._pmViewProjection = twgl.m4.identity();
+        twgl.m4.multiply(this._projection, this._pmView4(), this._pmViewProjection);
+        // the world box behind the stage's four corners
+        let left = Infinity;
+        let right = -Infinity;
+        let bottom = Infinity;
+        let top = -Infinity;
+        for (let i = 0; i < 4; i++) {
+            const sx = i & 1 ? this._xRight : this._xLeft;
+            const sy = i & 2 ? this._yTop : this._yBottom;
+            const wx = (inverse[0] * sx) + (inverse[2] * sy) + x;
+            const wy = (inverse[1] * sx) + (inverse[3] * sy) + y;
+            if (wx < left) left = wx;
+            if (wx > right) right = wx;
+            if (wy < bottom) bottom = wy;
+            if (wy > top) top = wy;
+        }
+        this._pmViewBox = [left, right, bottom, top];
+    }
+
+    /**
+     * @returns {module:twgl/m4.Mat4} the view as a 4 x 4 matrix (only while the camera is moved)
+     */
+    _pmView4 () {
+        const v = this._pmView;
+        return [v[0], v[1], 0, 0, v[2], v[3], 0, 0, 0, 0, 1, 0, v[4], v[5], 0, 1];
+    }
+
+    /**
+     * Section 427: a projection of screen coordinates made to take world coordinates.
+     * @param {module:twgl/m4.Mat4} projection - for screen coordinates
+     * @returns {module:twgl/m4.Mat4} the same with the camera in front; itself while the camera is not moved
+     */
+    _pmViewed (projection) {
+        return this._pmView === null ? projection : twgl.m4.multiply(projection, this._pmView4());
+    }
+
+    /**
+     * Section 427: fix a drawable to the screen (interface sprites, the backdrop, bubbles, the video): its
+     * position, size and direction are then screen coordinates, and the camera does not move it.
+     * @param {int} drawableID - the drawable
+     * @param {boolean} fixed - fixed to the screen
+     */
+    pmSetDrawableFixed (drawableID, fixed) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable) return;
+        fixed = !!fixed;
+        if (drawable._pmFixed === fixed) return;
+        drawable._pmFixed = fixed;
+        if (fixed) this._pmFixedDrawables.add(drawableID);
+        else this._pmFixedDrawables.delete(drawableID);
+        if (this._pmView !== null) {
+            drawable.setTransformDirty();
+            this.dirty = true;
+        }
+    }
+
+    /**
+     * Section 427: the screen box (after the camera) of points or hitbox shapes in world coordinates.
+     * @param {Array} shapes - flat polygons [x0, y0, x1, y1, ...] with an optional radius r, or [[x, y], ...]
+     * @param {boolean} flat - shapes are flat polygons
+     * @returns {Rectangle} the box
+     */
+    _pmScreenBox (shapes, flat) {
+        const v = this._pmView;
+        const zoom = this._pmCamera[2] / 100;
+        let left = Infinity;
+        let right = -Infinity;
+        let bottom = Infinity;
+        let top = -Infinity;
+        const add = (x, y, r) => {
+            const sx = (v[0] * x) + (v[2] * y) + v[4];
+            const sy = (v[1] * x) + (v[3] * y) + v[5];
+            if (sx - r < left) left = sx - r;
+            if (sx + r > right) right = sx + r;
+            if (sy - r < bottom) bottom = sy - r;
+            if (sy + r > top) top = sy + r;
+        };
+        for (let i = 0; i < shapes.length; i++) {
+            const p = shapes[i];
+            if (flat) {
+                const r = (p.r || 0) * zoom;
+                for (let j = 0; j < p.length; j += 2) add(p[j], p[j + 1], r);
+            } else {
+                add(p[0], p[1], 0);
+            }
+        }
+        const result = new Rectangle();
+        result.initFromBounds(left, right, bottom, top);
+        return result;
+    }
+
+    /**
+     * Section 427: a drawable's box on the screen, after the camera, for "touching edge", "if on edge, bounce" and
+     * screen space work. Without a moved camera the same as getBounds / pmHitboxBounds.
+     * @param {int} drawableID - the drawable
+     * @param {boolean} hitbox - the hitbox's box (pmHitboxBounds) instead of the outline's (getBounds)
+     * @returns {?Rectangle} the box; null as pmHitboxBounds gives it
+     */
+    pmScreenBounds (drawableID, hitbox) {
+        const bounds = hitbox ? this.pmHitboxBounds(drawableID) : this.getBounds(drawableID);
+        if (bounds === null || this._pmView === null) return bounds;
+        const drawable = this._allDrawables[drawableID];
+        if (hitbox && usesHitbox(drawable)) {
+            const polygons = drawable.pmHitPolygons();
+            if (polygons.length > 0) return this._pmScreenBox(polygons, true);
+        }
+        return this._pmScreenBox(drawable._getTransformedHullPoints(), false);
+    }
+
+    /**
+     * Section 427: getBoundsForBubble on the screen (bubbles are fixed to the screen).
+     * @param {int} drawableID - the drawable
+     * @returns {Rectangle} the box around the top 8 screen units of the outline
+     */
+    pmScreenBoundsForBubble (drawableID) {
+        if (this._pmView === null) return this.getBoundsForBubble(drawableID);
+        this.getBounds(drawableID); // the outline, made when needed
+        const v = this._pmView;
+        const points = this._allDrawables[drawableID]._getTransformedHullPoints().map(p => [
+            (v[0] * p[0]) + (v[2] * p[1]) + v[4],
+            (v[1] * p[0]) + (v[3] * p[1]) + v[5]
+        ]);
+        let maxY = -Infinity;
+        for (const p of points) if (p[1] > maxY) maxY = p[1];
+        const result = new Rectangle();
+        result.initFromPointsAABB(points.filter(p => p[1] > maxY - 8));
+        return result;
+    }
+
+    /**
+     * Section 427: getFastBounds on the screen.
+     * @param {Drawable} drawable - the drawable
+     * @returns {Rectangle} the box
+     */
+    _pmScreenFastBounds (drawable) {
+        if (this._pmView === null) return drawable.getFastBounds();
+        if (!drawable.needsConvexHullPoints()) {
+            if (drawable._transformDirty) drawable._calculateTransform();
+            return this._pmScreenBox(drawable._getTransformedHullPoints(), false);
+        }
+        if (drawable._transformDirty) drawable._calculateTransform();
+        const m = drawable._uniforms.u_modelMatrix;
+        const corners = [];
+        for (let i = 0; i < 4; i++) {
+            const u = i & 1 ? 0.5 : -0.5;
+            const w = i & 2 ? 0.5 : -0.5;
+            corners.push([m[12] + (u * m[0]) + (w * m[4]), m[13] + (u * m[1]) + (w * m[5])]);
+        }
+        return this._pmScreenBox(corners, false);
+    }
+
     pmSetHitboxOff (drawableID, off) {
         const drawable = this._allDrawables[drawableID];
         if (!drawable || drawable.pmHitboxOff === !!off) return;
@@ -2774,9 +3026,6 @@ class RenderWebGL extends EventEmitter {
         const drawable = this._allDrawables[drawableID];
         if (!drawable.skin || !drawable.skin.getTexture([100, 100])) return null;
         const bounds = drawable.getFastBounds();
-        if (!this.offscreenTouching) {
-            bounds.clamp(this._xLeft, this._xRight, this._yBottom, this._yTop);
-        }
         if (bounds.width === 0 || bounds.height === 0) return null;
         return bounds;
     }
@@ -3328,58 +3577,6 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Update the position object's x & y members to keep the drawable fenced in view.
-     * @param {int} drawableID - The ID of the Drawable to update.
-     * @param {Array.<number, number>} position to be fenced - An array of type [x, y]
-     * @return {Array.<number, number>} The fenced position as an array [x, y]
-     */
-    getFencedPositionOfDrawable (drawableID, position, result) {
-        let x = position[0];
-        let y = position[1];
-
-        const drawable = this._allDrawables[drawableID];
-        if (!drawable) {
-            // @todo(https://github.com/LLK/scratch-vm/issues/2288) fix whatever's wrong in the VM which causes this, then add a warning or throw here.
-            // Right now this happens so much on some projects that a warning or exception here can hang the browser.
-            result = result || [];
-            result[0] = x;
-            result[1] = y;
-            return result;
-        }
-
-        const dx = x - drawable._position[0];
-        const dy = y - drawable._position[1];
-        const aabb = drawable._skin.getFenceBounds(drawable, __fenceBounds);
-        const inset = Math.floor(Math.min(aabb.width, aabb.height) / 2);
-
-        const sx = this._xRight - Math.min(FENCE_WIDTH, inset);
-        if (aabb.right + dx < -sx) x = Math.ceil(drawable._position[0] - (sx + aabb.right));
-        else if (aabb.left + dx > sx) x = Math.floor(drawable._position[0] + (sx - aabb.left));
-        const sy = this._yTop - Math.min(FENCE_WIDTH, inset);
-        if (aabb.top + dy < -sy) y = Math.ceil(drawable._position[1] - (sy + aabb.top));
-        else if (aabb.bottom + dy > sy) y = Math.floor(drawable._position[1] + (sy - aabb.bottom));
-        // Desktop fork (section 169): an optional array to write into, so a move makes no garbage
-        result = result || [];
-        result[0] = x;
-        result[1] = y;
-        return result;
-    }
-
-    /**
-     * translate the pen points
-     * @param {int} penSkinID - the unique ID of a Pen Skin.
-     * @param {number} x - the X offset of the translation.
-     * @param {number} y - the Y offset of the translation.
-     * @param {number} scale - the scale of the translation.
-     * @param {number} dir - the direction of the translation.
-     */
-    penTranslate (penSkinID, x, y, scale, dir) {
-        this.dirty = true;
-        const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
-        skin.updatePenPointOffset(x, y, scale, dir);
-    }
-
-    /**
      * Clear a pen layer.
      * @param {int} penSkinID - the unique ID of a Pen Skin.
      */
@@ -3593,6 +3790,11 @@ class RenderWebGL extends EventEmitter {
             opts.framebufferWidth !== this._nativeSize[0] &&
             opts.framebufferHeight !== this._nativeSize[1];
         const framebufferScale = [0, 0];
+        // Section 427: drawing through the camera: what is seen (world box) and the zoom (skins drawn finer)
+        const cullBox = opts.pmCullBox || null;
+        const zoom = opts.pmZoom || 1;
+        const zoomScale = [0, 0];
+        const viewMoved = this._pmView !== null;
 
         // Desktop fork (section 120): clip boxes and blend modes, only when drawing the stage or stamping
         const drawModes = opts.drawModes || null;
@@ -3705,7 +3907,15 @@ class RenderWebGL extends EventEmitter {
                         uniformHasBeenSet = true;
                     }
 
-                    if (!drawable.inViewport(halfNativeSizeX, halfNativeSizeY)) continue;
+                    // section 427: a world drawable against the box the camera sees; fixed ones against the
+                    // stage (their position is a screen one), not at all in a draw that does not go through the
+                    // camera (stamps): there they are not where their position says
+                    if (cullBox !== null && !drawable._pmFixed) {
+                        if (!drawable.inViewport(cullBox[0], cullBox[1], cullBox[2], cullBox[3])) continue;
+                    } else if (!(viewMoved && drawable._pmFixed && cullBox === null) &&
+                        !drawable.inViewport(-halfNativeSizeX, halfNativeSizeX, -halfNativeSizeY, halfNativeSizeY)) {
+                        continue;
+                    }
                     // If unconfirm was not set before
                     if (!uniformHasBeenSet) drawable.getUniforms();
                 } else {
@@ -3726,6 +3936,11 @@ class RenderWebGL extends EventEmitter {
                 framebufferScale[0] = (drawableScale[0] * opts.framebufferWidth) / this._nativeSize[0];
                 framebufferScale[1] = (drawableScale[1] * opts.framebufferHeight) / this._nativeSize[1];
                 drawableScale = framebufferScale;
+            }
+            if (zoom !== 1 && !drawable._pmFixed) { // section 427
+                zoomScale[0] = drawableScale[0] * zoom;
+                zoomScale[1] = drawableScale[1] * zoom;
+                drawableScale = zoomScale;
             }
             const drawableTransform = drawable.transform || __noTransform;
 
