@@ -15,6 +15,7 @@ const ShaderManager = require('./ShaderManager');
 const SVGSkin = require('./SVGSkin');
 const TextBubbleSkin = require('./TextBubbleSkin');
 const TextCostumeSkin = require('./TextCostumeSkin');
+const TilemapSkin = require('./pm-tilemap');
 const EffectTransform = require('./EffectTransform');
 const CanvasMeasurementProvider = require('./util/canvas-measurement-provider');
 const log = require('./util/log');
@@ -242,6 +243,8 @@ class RenderWebGL extends EventEmitter {
 
         // Desktop fork (section 163): what the stage draw collects for an instanced call
         this._pmBatch = {data: new Float32Array(6 * 1024), drawables: [], scales: [], buffer: null};
+        // Desktop fork (section 419): what changes between a tilemap's chunks
+        this._pmChunkUniforms = {u_tileIndex: null, u_modelMatrix: null};
 
         /** @type {function} */
         this._exitRegion = null;
@@ -790,6 +793,9 @@ class RenderWebGL extends EventEmitter {
         for (const drawable of this._allDrawables) {
             if (drawable && drawable.skin) drawable.skin.pmLastUsed = now;
             if (drawable && drawable.pmHeldSkin) drawable.pmHeldSkin.pmLastUsed = now;
+            // section 419: a tilemap shows its tileset's costume skin
+            const tileset = drawable && drawable.skin && drawable.skin.pmTilemap ? drawable.skin.pmTilesetSkin() : null;
+            if (tileset) tileset.pmLastUsed = now;
         }
         const skins = [];
         for (const skin of this._allSkins) {
@@ -977,6 +983,110 @@ class RenderWebGL extends EventEmitter {
         const skin = new SkinClass(skinId, ...args);
         this._allSkins[skinId] = skin;
         return skin;
+    }
+
+    /**
+     * Desktop fork (section 419): make a skin that draws a tile layer of the Tilemaps extension (pm-tilemap.js).
+     * @param {object} layer - the layer
+     * @returns {int} the skin's ID
+     */
+    pmCreateTilemapSkin (layer) {
+        return this.createCustomSkin(TilemapSkin, this, layer).id;
+    }
+
+    /**
+     * Desktop fork (section 419): where a tilemap's tiles come from.
+     * @param {int} skinId - the tilemap's skin
+     * @param {?int} tilesetSkinId - the costume skin of the tileset (null: none)
+     * @param {number} width - a tile's width, in costume units
+     * @param {number} height - a tile's height
+     * @param {number} spacing - the gap between tiles
+     * @param {number} margin - the border around them
+     */
+    pmSetTilemapTileset (skinId, tilesetSkinId, width, height, spacing, margin) {
+        const skin = this._allSkins[skinId];
+        if (!skin || !skin.pmTilemap) return;
+        skin.setTileset(tilesetSkinId, width, height, spacing, margin);
+        this.dirty = true;
+    }
+
+    /**
+     * Desktop fork (section 419).
+     * @param {int} skinId - a tilemap's skin
+     * @param {boolean} smooth - draw its tiles smoothed instead of pixelated
+     */
+    pmSetTilemapSmooth (skinId, smooth) {
+        const skin = this._allSkins[skinId];
+        if (!skin || !skin.pmTilemap) return;
+        skin.setSmooth(smooth);
+        this.dirty = true;
+    }
+
+    /**
+     * Desktop fork (section 419): a tilemap's tiles changed; touching answers about it are made again.
+     * @param {int} drawableID - the tilemap's drawable
+     */
+    pmTilemapChanged (drawableID) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable || !drawable.skin || !drawable.skin.pmTilemap) return;
+        drawable.skin.pmLayerChanged();
+        drawable._clearTouchingCache();
+        this.dirty = true;
+    }
+
+    /**
+     * Desktop fork (section 419): move a drawable to the front of another layer group.
+     * @param {int} drawableID - the drawable
+     * @param {string} fromGroup - the group it is in
+     * @param {string} toGroup - the group it goes to
+     */
+    pmMoveDrawableToGroup (drawableID, fromGroup, toGroup) {
+        const from = this._layerGroups[fromGroup];
+        if (!from || !Object.prototype.hasOwnProperty.call(this._layerGroups, toGroup)) return;
+        if (fromGroup === toGroup) {
+            this.setDrawableOrder(drawableID, Infinity, toGroup);
+            return;
+        }
+        const endIndex = this._endIndexForKnownLayerGroup(from);
+        const index = this._pmFindInDrawList(drawableID, from.drawListOffset, endIndex);
+        if (index >= endIndex) return;
+        this._touchingChanges++;
+        this.dirty = true;
+        this._drawList.splice(index, 1);
+        this._updateOffsets('delete', from.groupIndex);
+        this._addToDrawList(drawableID, toGroup);
+    }
+
+    /**
+     * Desktop fork (section 419): the tile numbers of a tilemap whose pixels a drawable touches.
+     * @param {int} drawableID - the drawable (a sprite: by its hitbox)
+     * @param {int} mapDrawableID - the tilemap's drawable
+     * @returns {Array<int>} the tile numbers, each once
+     */
+    pmTilesTouched (drawableID, mapDrawableID) {
+        const drawable = this._allDrawables[drawableID];
+        const map = this._allDrawables[mapDrawableID];
+        if (!drawable || !map || !map.skin || !map.skin.pmTilemap || !drawable._visible || !map._visible) return [];
+        if (usesHitbox(drawable) && drawable.pmHitboxOff) return [];
+        const candidates = this._candidatesTouching(drawableID, [mapDrawableID]);
+        if (candidates.length === 0) return [];
+        const bounds = this._candidatesBounds(candidates);
+        drawable.updateCPURenderAttributes();
+        map.updateCPURenderAttributes();
+        const touching = touchTest(drawable);
+        const skin = map.skin;
+        const found = new Set();
+        const point = __isTouchingDrawablesPoint;
+        for (let x = bounds.left; x <= bounds.right; x++) {
+            point[0] = x;
+            for (let y = bounds.bottom; y <= bounds.top; y++) {
+                point[1] = y;
+                if (!touching(point) || !map.isTouching(point)) continue;
+                const id = skin.pmTileAt(Drawable.pmLocalPosition(map, point)) & 0xffff;
+                if (id !== 0) found.add(id);
+            }
+        }
+        return [...found];
     }
 
     /**
@@ -3215,6 +3325,35 @@ class RenderWebGL extends EventEmitter {
             twgl.drawBufferInfo(gl, this._bufferInfo, gl.TRIANGLES);
         };
 
+        // Desktop fork (section 419): a tilemap, one draw per chunk on screen (pm-tilemap.js)
+        const drawTilemap = (drawable, drawableScale, effectBits) => {
+            const skin = drawable.skin;
+            drawable.uniformApplied = true;
+            const uniforms = Object.assign({u_projectionMatrix: projection},
+                skin.getUniforms(drawableScale), drawable.getUniforms());
+            if (opts.extraUniforms) Object.assign(uniforms, opts.extraUniforms);
+            const count = skin.pmVisibleChunks(gl, uniforms.u_modelMatrix, projection);
+            if (count === 0) return;
+            const shader = this._shaderManager.getShader(drawMode, effectBits, true);
+            this._doExitDrawRegion();
+            this._regionId = shader;
+            currentShader = shader;
+            gl.useProgram(shader.program);
+            twgl.setBuffersAndAttributes(gl, shader, this._bufferInfo);
+            twgl.setTextureParameters(gl, uniforms.u_skin, skin.pmTilesetFilter(gl));
+            if (drawModes !== null && (drawModesSet || drawable.clipbox !== null || drawable.blendMode !== null)) {
+                drawModesSet = DrawModes.apply(gl, drawable.clipbox, drawable.blendMode, drawModes, this._nativeSize);
+            }
+            twgl.setUniforms(shader, uniforms);
+            const chunk = this._pmChunkUniforms;
+            for (let i = 0; i < count; i++) {
+                chunk.u_tileIndex = skin.pmChunkTextures[i];
+                chunk.u_modelMatrix = skin.pmChunkMatrices[i];
+                twgl.setUniforms(shader, chunk);
+                twgl.drawBufferInfo(gl, this._bufferInfo, gl.TRIANGLES);
+            }
+        };
+
         const flushBatch = () => {
             const count = batchCount;
             batchCount = 0;
@@ -3283,6 +3422,11 @@ class RenderWebGL extends EventEmitter {
             let effectBits = drawable.enabledEffects;
             effectBits &= Object.prototype.hasOwnProperty.call(opts, 'effectMask')
                 ? opts.effectMask : effectBits;
+            if (drawable.skin.pmTilemap === true) {
+                if (batchCount > 0) flushBatch();
+                drawTilemap(drawable, drawableScale, effectBits);
+                continue;
+            }
             if (batching && effectBits === 0 && !drawModesSet && drawable.clipbox === null && drawable.blendMode === null &&
                 drawable.skin.getUniforms === Skin.prototype.getUniforms) {
                 const texture = drawable.skin.getTexture(drawableScale);

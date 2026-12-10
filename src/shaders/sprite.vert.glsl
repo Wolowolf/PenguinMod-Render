@@ -42,7 +42,12 @@ uniform float u_repeatY;
 
 attribute vec2 a_position;
 
+#ifdef TILEMAP
+// Desktop fork (section 419): exact enough to find a pixel of a tile in a chunk
+varying highp vec2 v_texCoord;
+#else
 varying vec2 v_texCoord;
+#endif
 
 void main() {
 	#ifdef DRAW_MODE_line

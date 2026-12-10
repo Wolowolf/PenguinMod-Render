@@ -64,7 +64,15 @@ uniform vec4 u_backgroundColor;
 
 uniform sampler2D u_skin;
 
-#ifndef DRAW_MODE_background
+#ifdef TILEMAP
+// Desktop fork (section 419): a tilemap chunk (pm-tilemap.js). u_skin is the tileset; u_tileIndex the chunk's tiles.
+uniform sampler2D u_tileIndex;
+uniform highp vec4 u_tileGrid;
+uniform highp vec4 u_tileSize;
+uniform highp vec2 u_tileInset;
+uniform highp float u_chunkTiles;
+varying highp vec2 v_texCoord;
+#elif !defined(DRAW_MODE_background)
 varying vec2 v_texCoord;
 #endif
 
@@ -140,6 +148,36 @@ vec3 decimalToRGB(highp float decimalColor) {
 
 const vec2 kCenter = vec2(0.5, 0.5);
 
+#ifdef TILEMAP
+// The tileset's pixel for a point of the chunk (0..1): its tile from the index texture (R, G: tile number, 0 = empty;
+// B: turn bits, 4 swaps x and y, 2 flips upside down, 1 flips left-right), then that point of the tile in the tileset.
+vec4 pmTilePixel (highp vec2 coord)
+{
+	highp vec2 local = coord * u_chunkTiles;
+	highp vec2 cell = min(floor(local), vec2(u_chunkTiles - 1.0));
+	highp vec4 index = texture2D(u_tileIndex, (cell + 0.5) / u_chunkTiles);
+	highp float id = floor(index.r * 255.0 + 0.5) + floor(index.g * 255.0 + 0.5) * 256.0;
+	if (id < 0.5) return vec4(0.0);
+	highp float turn = floor(index.b * 255.0 + 0.5);
+	highp vec2 within = clamp(local - cell, 0.0, 1.0);
+	if (turn >= 4.0) {
+		within = within.yx;
+		turn -= 4.0;
+	}
+	if (turn >= 2.0) {
+		within.y = 1.0 - within.y;
+		turn -= 2.0;
+	}
+	if (turn >= 1.0) within.x = 1.0 - within.x;
+	highp float n = id - 1.0;
+	highp float row = floor((n + 0.5) / u_tileSize.z);
+	highp float column = n - row * u_tileSize.z;
+	if (row >= u_tileSize.w) return vec4(0.0);
+	within = clamp(within, u_tileInset, 1.0 - u_tileInset);
+	return texture2D(u_skin, u_tileGrid.xy + vec2(column, row) * u_tileGrid.zw + within * u_tileSize.xy);
+}
+#endif // TILEMAP
+
 void main()
 {
 	#if !(defined(DRAW_MODE_line) || defined(DRAW_MODE_background))
@@ -198,7 +236,11 @@ void main()
 	}
 	#endif // ENABLE_repeat_y
 
+	#ifdef TILEMAP
+	gl_FragColor = pmTilePixel(v_texCoord);
+	#else
 	gl_FragColor = texture2D(u_skin, texcoord0);
+	#endif
 
 	#if defined(ENABLE_color) || defined(ENABLE_brightness) || defined(ENABLE_saturation) || defined(ENABLE_tintColor)
 	// Divide premultiplied alpha values for proper color processing

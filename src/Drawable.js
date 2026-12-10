@@ -957,6 +957,17 @@ class Drawable {
      * @param {number} [effectMask] A bitmask for which effects to use. Optional.
      * @returns {Uint8ClampedArray} The dst object filled with the color4b
      */
+    /**
+     * Desktop fork (section 419): a stage point in a Drawable's texture coordinates (getLocalPosition, shared copy).
+     * The caller is responsible for ensuring this drawable's inverse matrix is up-to-date.
+     * @param {Drawable} drawable - the Drawable
+     * @param {twgl.v3} vec - the stage point
+     * @returns {twgl.v3} the point (reused: copy it to keep it)
+     */
+    static pmLocalPosition (drawable, vec) {
+        return getLocalPosition(drawable, vec);
+    }
+
     static sampleColor4b (vec, drawable, dst, effectMask) {
         const localPosition = getLocalPosition(drawable, vec);
         if (localPosition[0] < 0 || localPosition[1] < 0 ||

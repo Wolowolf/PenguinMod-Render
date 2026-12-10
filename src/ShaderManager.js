@@ -21,6 +21,9 @@ class ShaderManager {
                 this._shaderCache[modeName] = [];
             }
         }
+
+        // Desktop fork (section 419): the same shaders built for tilemap chunks (TILEMAP), by draw mode and effects
+        this._pmTilemapCache = {};
     }
 
     /**
@@ -28,10 +31,13 @@ class ShaderManager {
      * Build the shader if necessary.
      * @param {ShaderManager.DRAW_MODE} drawMode Draw normally, silhouette, etc.
      * @param {int} effectBits Bitmask representing the enabled effects.
+     * @param {boolean} [tilemap] Desktop fork (section 419): for a tilemap chunk.
      * @returns {ProgramInfo} The shader's program info.
      */
-    getShader (drawMode, effectBits) {
-        const cache = this._shaderCache[drawMode];
+    getShader (drawMode, effectBits, tilemap) {
+        const cache = tilemap ?
+            (this._pmTilemapCache[drawMode] || (this._pmTilemapCache[drawMode] = [])) :
+            this._shaderCache[drawMode];
         if (drawMode === ShaderManager.DRAW_MODE.silhouette) {
             // Silhouette mode isn't affected by these effects.
             // Desktop fork: neither by saturation and tint (they only change color; with them the
@@ -41,7 +47,7 @@ class ShaderManager {
         }
         let shader = cache[effectBits];
         if (!shader) {
-            shader = cache[effectBits] = this._buildShader(drawMode, effectBits);
+            shader = cache[effectBits] = this._buildShader(drawMode, effectBits, tilemap);
         }
         return shader;
     }
@@ -50,10 +56,11 @@ class ShaderManager {
      * Build the shader for a particular set of active effects.
      * @param {ShaderManager.DRAW_MODE} drawMode Draw normally, silhouette, etc.
      * @param {int} effectBits Bitmask representing the enabled effects.
+     * @param {boolean} [tilemap] Desktop fork (section 419): for a tilemap chunk.
      * @returns {ProgramInfo} The new shader's program info.
      * @private
      */
-    _buildShader (drawMode, effectBits) {
+    _buildShader (drawMode, effectBits, tilemap) {
         const numEffects = ShaderManager.EFFECTS.length;
 
         const defines = [
@@ -64,6 +71,8 @@ class ShaderManager {
                 defines.push(`#define ENABLE_${ShaderManager.EFFECTS[index]}`);
             }
         }
+
+        if (tilemap) defines.push('#define TILEMAP');
 
         const definesText = `${defines.join('\n')}\n`;
 
