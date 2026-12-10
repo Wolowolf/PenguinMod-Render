@@ -75,18 +75,18 @@ const rayMeetsRect = (x, y, dx, dy, length, rect) => {
     return near <= far;
 };
 
-// Desktop fork (section 373): costumes (SVG and bitmap skins) touch by their hitboxes (pm-hitbox.js); pen layers,
-// videos, text and other skins keep touching by their pixels.
-const usesHitbox = drawable => {
-    const skin = drawable.skin;
-    return !!skin && (skin.constructor === SVGSkin || skin.constructor === BitmapSkin);
-};
+// Desktop fork (section 373): costumes (SVG and bitmap skins) touch by their hitboxes (pm-hitbox.js). Section 430:
+// any other picture a sprite wears by its box (Drawable.pmUsesHitbox); tile maps keep touching by their tiles'
+// pixels; pen layers, pen papers, bubbles, the camera layer and extension layers touch nothing.
+const usesHitbox = drawable => drawable.pmUsesHitbox();
+// Section 430: the only drawables left to the pixel loops (a tile map's pixels against a hitbox)
+const pixelTouching = drawable => !!drawable.skin && !!drawable.skin.pmTilemap;
 // The effects that change a costume's outline (its hull is then not the costume's own)
 const SHAPE_EFFECTS = ShaderManager.EFFECTS.reduce((mask, name) => {
     const info = ShaderManager.EFFECT_INFO[name];
     return info.shapeChanges ? mask | info.mask : mask;
 }, 0);
-// A point test for the pixel loops: a costume by its hitbox, any other drawable by its pixels
+// A point test for the pixel loops: a hitbox by its polygons, a tile map by its pixels
 const touchTest = drawable => {
     if (!usesHitbox(drawable)) return point => drawable.isTouching(point);
     const polygons = drawable.pmHitPolygons();
@@ -1139,7 +1139,7 @@ class RenderWebGL extends EventEmitter {
         const drawable = this._allDrawables[drawableID];
         const map = this._allDrawables[mapDrawableID];
         if (!drawable || !map || !map.skin || !map.skin.pmTilemap || !drawable._visible || !map._visible) return [];
-        if (usesHitbox(drawable) && drawable.pmHitboxOff) return [];
+        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return [];
         const candidates = this._candidatesTouching(drawableID, [mapDrawableID]);
         if (candidates.length === 0) return [];
         const bounds = this._candidatesBounds(candidates);
@@ -1274,6 +1274,20 @@ class RenderWebGL extends EventEmitter {
             return;
         }
         drawable.interactive = false;
+    }
+
+    /**
+     * Desktop fork (section 430): mark the drawable of a sprite or the stage (the VM's RenderedTarget). Only such a
+     * drawable touches by a box when it wears a picture that is not a costume (Drawable.pmUsesHitbox).
+     * @param {number} drawableID The drawable's ID
+     */
+    pmMarkSpriteDrawable (drawableID) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable || drawable.pmSprite) return;
+        drawable.pmSprite = true;
+        drawable._pmHitDirty = true;
+        drawable._clearTouchingCache();
+        this._touchingChanges++;
     }
 
     /**
@@ -1821,24 +1835,23 @@ class RenderWebGL extends EventEmitter {
 
     /**
      * Desktop fork (section 373): the hitbox part of a touching question. A drawable with its hitbox off touches
-     * nothing and is touched by nothing.
+     * nothing and is touched by nothing. Section 430: an asker without a hitbox touches nothing; only tile maps are
+     * left for the pixel loop.
      * @param {Drawable} drawable - the asker
      * @param {Array<object>} candidates - from _candidatesTouching
      * @returns {true|Array<object>} true when a hitbox pair overlaps, else the candidates left for the pixel loop
      * @private
      */
     _pmHitboxCandidates (drawable, candidates) {
-        const mine = usesHitbox(drawable);
-        if (mine && drawable.pmHitboxOff) return [];
-        const polygons = mine ? drawable.pmHitPolygons() : null;
+        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return [];
+        const polygons = drawable.pmHitPolygons();
         const rest = [];
         for (let index = 0; index < candidates.length; index++) {
             const other = candidates[index].drawable;
-            if (!usesHitbox(other)) {
+            if (pixelTouching(other)) {
                 rest.push(candidates[index]);
-            } else if (!other.pmHitboxOff) {
-                if (!mine) rest.push(candidates[index]);
-                else if (Hitbox.polygonsOverlap(polygons, other.pmHitPolygons())) return true;
+            } else if (usesHitbox(other) && !other.pmHitboxOff) {
+                if (Hitbox.polygonsOverlap(polygons, other.pmHitPolygons())) return true;
             }
         }
         return rest;
@@ -1862,17 +1875,17 @@ class RenderWebGL extends EventEmitter {
         }
 
         const drawable = this._allDrawables[drawableID];
-        // Desktop fork (section 373): a point inside the overlap of the first hitbox pair that overlaps
-        const mine = usesHitbox(drawable);
-        if (mine && drawable.pmHitboxOff) return null;
+        // Desktop fork (section 373): a point inside the overlap of the first hitbox pair that overlaps; section 430:
+        // an asker without a hitbox touches nothing, only tile maps are left for the pixel loop
+        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return null;
         const pixelCandidates = [];
         for (let index = 0; index < candidates.length; index++) {
             const other = candidates[index].drawable;
-            if (!usesHitbox(other) || !mine) {
-                if (!(usesHitbox(other) && other.pmHitboxOff)) pixelCandidates.push(candidates[index]);
+            if (pixelTouching(other)) {
+                pixelCandidates.push(candidates[index]);
                 continue;
             }
-            if (other.pmHitboxOff) continue;
+            if (!usesHitbox(other) || other.pmHitboxOff) continue;
             const as = drawable.pmHitPolygons();
             const bs = other.pmHitPolygons();
             for (let i = 0; i < as.length; i++) {
@@ -1991,37 +2004,9 @@ class RenderWebGL extends EventEmitter {
             touchHeight
         );
 
-        // Desktop fork (section 373): a costume by its hitbox
-        if (usesHitbox(drawable)) {
-            if (drawable.pmHitboxOff) return false;
-            return Hitbox.polygonsTouchRect(drawable.pmHitPolygons(), bounds.left, bounds.right, bounds.bottom, bounds.top);
-        }
-
-        const drawableBounds = drawable.getFastBounds();
-        drawableBounds.snapToInt();
-        if (!drawableBounds.intersects(bounds)) {
-            return false;
-        }
-
-        drawable.updateCPURenderAttributes();
-
-        const worldPos = twgl.v3.create();
-        for (
-            worldPos[1] = bounds.bottom;
-            worldPos[1] <= bounds.top;
-            worldPos[1]++
-        ) {
-            for (
-                worldPos[0] = bounds.left;
-                worldPos[0] <= bounds.right;
-                worldPos[0]++
-            ) {
-                if (drawable.isTouching(worldPos)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        // Desktop fork (section 373): by its hitbox; section 430: a drawable without one touches nothing
+        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return false;
+        return Hitbox.polygonsTouchRect(drawable.pmHitPolygons(), bounds.left, bounds.right, bounds.bottom, bounds.top);
     }
 
     /**
@@ -2029,6 +2014,8 @@ class RenderWebGL extends EventEmitter {
      * This function will pick all drawables that are visible, unless specific
      * candidate drawable IDs are provided.    Used for determining what is clicked
      * or dragged.    Will not select hidden / ghosted sprites.
+     * Desktop fork (section 430): by hitboxes, as touching sees them: the topmost drawable whose hitbox touches the
+     * picking area (a sprite with its hitbox off, pen layers, bubbles and extension layers are never picked).
      *
      * @param {int} centerX The client x coordinate of the picking location.
      * @param {int} centerY The client y coordinate of the picking location.
@@ -2049,68 +2036,20 @@ class RenderWebGL extends EventEmitter {
             return false;
         }
 
-        candidateIDs = (candidateIDs || this._drawList).filter(id => {
+        const ids = candidateIDs || this._drawList;
+        // Top first: the drawable drawn last over the area wins
+        for (let d = ids.length - 1; d >= 0; d--) {
+            const id = ids[d];
             const drawable = this._allDrawables[id];
-            if (!candidateIDs && !drawable.interactive) {
-                return false;
-            }
-            // default pick list ignores visible and ghosted sprites.
-            if (drawable.getVisible() && drawable.getUniforms().u_ghost !== 0) {
-                const drawableBounds = drawable.getFastBounds();
-                const inRange = bounds.intersects(drawableBounds);
-                if (!inRange) return false;
-
-                drawable.updateCPURenderAttributes();
-                return true;
-            }
-            return false;
-        });
-        if (candidateIDs.length === 0) {
-            return false;
-        }
-
-        const hits = [];
-        const worldPos = twgl.v3.create(0, 0, 0);
-        // Iterate over the scratch pixels and check if any candidate can be
-        // touched at that point.
-        for (
-            worldPos[1] = bounds.bottom;
-            worldPos[1] <= bounds.top;
-            worldPos[1]++
-        ) {
-            for (
-                worldPos[0] = bounds.left;
-                worldPos[0] <= bounds.right;
-                worldPos[0]++
-            ) {
-                // Check candidates in the reverse order they would have been
-                // drawn. This will determine what candiate's silhouette pixel
-                // would have been drawn at the point.
-                for (let d = candidateIDs.length - 1; d >= 0; d--) {
-                    const id = candidateIDs[d];
-                    const drawable = this._allDrawables[id];
-                    if (drawable.isTouching(worldPos)) {
-                        hits[id] = (hits[id] || 0) + 1;
-                        break;
-                    }
-                }
+            if (!drawable || (!candidateIDs && !drawable.interactive)) continue;
+            // hidden and fully ghosted drawables are never picked
+            if (!drawable.getVisible() || drawable.getUniforms().u_ghost === 0) continue;
+            if (!usesHitbox(drawable) || drawable.pmHitboxOff) continue;
+            if (Hitbox.polygonsTouchRect(drawable.pmHitPolygons(), bounds.left, bounds.right, bounds.bottom, bounds.top)) {
+                return id;
             }
         }
-
-        // Bias toward selecting anything over nothing
-        hits[RenderConstants.ID_NONE] = 0;
-
-        let hit = RenderConstants.ID_NONE;
-        for (const hitID in hits) {
-            if (
-                Object.prototype.hasOwnProperty.call(hits, hitID) &&
-                hits[hitID] > hits[hit]
-            ) {
-                hit = hitID;
-            }
-        }
-
-        return Number(hit);
+        return RenderConstants.ID_NONE;
     }
 
     /**
@@ -2736,6 +2675,27 @@ class RenderWebGL extends EventEmitter {
             corners.push([m[12] + (u * m[0]) + (w * m[4]), m[13] + (u * m[1]) + (w * m[5])]);
         }
         return this._pmScreenBox(corners, false);
+    }
+
+    /**
+     * Desktop fork (section 430): the area of a drawable's hitbox, for blocks that read the camera picture under a
+     * sprite (video motion on a sprite); visible or not, hitbox off or not.
+     * @param {int} drawableID - the drawable
+     * @returns {?object} {left, right, bottom, top, contains(x, y)} in stage coordinates; null without a hitbox
+     */
+    pmHitboxArea (drawableID) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable || !usesHitbox(drawable)) return null;
+        const polygons = drawable.pmHitPolygons();
+        if (polygons.length === 0) return null;
+        const box = Hitbox.polygonsBox(polygons);
+        return {
+            left: box[0],
+            bottom: box[1],
+            right: box[2],
+            top: box[3],
+            contains: (x, y) => Hitbox.pointInPolygons(polygons, x, y)
+        };
     }
 
     pmSetHitboxOff (drawableID, off) {
@@ -3396,8 +3356,8 @@ class RenderWebGL extends EventEmitter {
         const skin = drawable.skin;
         // Section 422: a costume touches by its hitbox (touchTest reads its shapes, also in the pixel loop), so its
         // box comes from its shapes alone: no silhouette is made or updated for it, and its box stays valid while
-        // its shapes are the same array
-        if ((skin.constructor === SVGSkin || skin.constructor === BitmapSkin) && !this.pmNoHitboxBoxes) {
+        // its shapes are the same array (section 430: also any other drawable touching by a hitbox)
+        if (usesHitbox(drawable) && !this.pmNoHitboxBoxes) {
             const polygons = drawable.pmHitPolygons();
             if (polygons.length > 0) {
                 if (

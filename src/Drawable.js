@@ -7,6 +7,12 @@ const EffectTransform = require('./EffectTransform');
 const log = require('./util/log');
 const DrawModes = require('./DrawModes');
 const {roundedToPolygon} = require('./pm-hitbox');
+const SVGSkin = require('./SVGSkin');
+const BitmapSkin = require('./BitmapSkin');
+
+// Section 430: a costume (an SVG or bitmap skin, not a private camera picture) touches by its hitbox shapes; any other
+// picture a sprite wears (videos, text, ...) by the box around that picture
+const isCostumeSkin = skin => (skin.constructor === SVGSkin || skin.constructor === BitmapSkin) && !skin.private;
 
 /**
  * An internal workspace for calculating texture locations from world vectors
@@ -153,6 +159,10 @@ class Drawable {
         this._pmHitPolys = null;
         this._pmHitDirty = true;
         this.pmHitboxOff = false;
+        // Section 430: the drawable of a sprite or the stage (RenderWebGL.pmMarkSpriteDrawable): it touches by a box
+        // when it wears a picture that is not a costume; any other drawable that is not a costume (pen layers, pen
+        // papers, bubbles, the camera layer, layers of extensions) touches nothing and is never clicked
+        this.pmSprite = false;
         // Section 379: the automatic hitbox (its fitted shapes, section 381, costume units), made again with the hull
         this._pmTrace = null;
         // Section 427: fixed to the screen (RenderWebGL.pmSetDrawableFixed): its position, size and direction are
@@ -699,11 +709,20 @@ class Drawable {
         const skin = this.skin;
         const polygons = [];
         if (skin) {
-            // The costume's own shapes, else its automatic hitbox (sections 379, 381)
-            let shapes = skin.pmHitPolys;
-            if (!shapes) {
-                if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);
-                shapes = this._pmTrace.polygons;
+            let shapes;
+            if (isCostumeSkin(skin)) {
+                // The costume's own shapes, else its automatic hitbox (sections 379, 381)
+                shapes = skin.pmHitPolys;
+                if (!shapes) {
+                    if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);
+                    shapes = this._pmTrace.polygons;
+                }
+            } else {
+                // Section 430: any other picture: the box around it
+                const [width, height] = skin.size;
+                const [cx, cy] = skin.rotationCenter;
+                shapes = width > 0 && height > 0 ?
+                    [[-cx, cy - height, width - cx, cy - height, width - cx, cy, -cx, cy]] : [];
             }
             if (this._transformDirty) this._calculateTransform();
             const tm = twgl.m4.multiply(this._uniforms.u_modelMatrix, __hullProjection, __hullMatrix);
@@ -749,6 +768,16 @@ class Drawable {
         this._pmHitPolys = polygons;
         this._pmHitDirty = false;
         return polygons;
+    }
+
+    /**
+     * Section 430: whether this drawable touches by hitbox polygons (pmHitPolygons): every costume, and any picture a
+     * sprite wears; tile maps touch by their tiles (RenderWebGL), everything else touches nothing.
+     * @return {boolean} it touches by polygons
+     */
+    pmUsesHitbox () {
+        const skin = this.skin;
+        return !!skin && !skin.pmTilemap && (this.pmSprite || isCostumeSkin(skin));
     }
 
     /**
