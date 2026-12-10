@@ -41,6 +41,40 @@ const BATCH_MIN = 4;
 
 const __isTouchingDrawablesPoint = twgl.v3.create();
 
+// Desktop fork (section 420): rays. [t, nx, ny, column, row, tile] of the shape or tile being tested.
+const __rayHit = [0, 0, 0, 0, 0, 0];
+/**
+ * Whether a ray (direction of length 1) reaches a rectangle within a length, its edge included.
+ * @param {number} x - start x
+ * @param {number} y - start y
+ * @param {number} dx - direction x
+ * @param {number} dy - direction y
+ * @param {number} length - how far it reaches
+ * @param {Rectangle} rect - the rectangle
+ * @returns {boolean} it does
+ */
+const rayMeetsRect = (x, y, dx, dy, length, rect) => {
+    let near = 0;
+    let far = length;
+    if (dx === 0) {
+        if (x < rect.left || x > rect.right) return false;
+    } else {
+        const a = (rect.left - x) / dx;
+        const b = (rect.right - x) / dx;
+        near = Math.max(near, Math.min(a, b));
+        far = Math.min(far, Math.max(a, b));
+    }
+    if (dy === 0) {
+        if (y < rect.bottom || y > rect.top) return false;
+    } else {
+        const a = (rect.bottom - y) / dy;
+        const b = (rect.top - y) / dy;
+        near = Math.max(near, Math.min(a, b));
+        far = Math.min(far, Math.max(a, b));
+    }
+    return near <= far;
+};
+
 // Desktop fork (section 373): costumes (SVG and bitmap skins) touch by their hitboxes (pm-hitbox.js); pen layers,
 // videos, text and other skins keep touching by their pixels.
 const usesHitbox = drawable => {
@@ -293,6 +327,12 @@ class RenderWebGL extends EventEmitter {
         this._touchingLog = null;
         this._touchingDrawableChanges = 0;
         this.pmNoTouchingGrid = false;
+        // Desktop fork (section 420): rays (pmRaycast): the ray being cast, its grid test, the sprite layer's list
+        this._pmRay = null;
+        this._pmRayGrid = null;
+        this._pmRayGridTest = null;
+        this._pmSprites = null;
+        this._pmSpritesStructure = -1;
 
         this.dirty = true;
 
@@ -2533,6 +2573,145 @@ class RenderWebGL extends EventEmitter {
         return {x, y, firstX: first[0], firstY: first[1]};
     }
 
+    /**
+     * Desktop fork (section 420): the drawables of the sprite layer group, for rays at any sprite. Kept until a
+     * drawable is created, removed or moved between layers.
+     * @returns {Array<int>} their IDs, bottom first like the draw list; [] without a sprite group
+     * @private
+     */
+    _pmSpriteList () {
+        const structure = this._touchingChanges - this._touchingDrawableChanges;
+        if (this._pmSprites === null || this._pmSpritesStructure !== structure) {
+            const group = this._layerGroups.sprite;
+            // tile maps placed among the sprites are left out: their skin would keep the list out of a grid
+            this._pmSprites = group ?
+                this._drawList.slice(group.drawListOffset, this._endIndexForKnownLayerGroup(group)).filter(id => {
+                    const drawable = this._allDrawables[id];
+                    return !(drawable && drawable.skin && drawable.skin.pmTilemap);
+                }) :
+                [];
+            this._pmSpritesStructure = structure;
+        }
+        return this._pmSprites;
+    }
+
+    /**
+     * Desktop fork (section 420): test one candidate of a ray (this._pmRay) and keep it when it is the nearest so far
+     * (on a tie, the one higher in the list: smaller index). Same rules as touching: visible costumes with their
+     * hitbox on, not the asker, no private skins.
+     * @param {Drawable} drawable - the candidate
+     * @param {int} id - its ID
+     * @param {int} index - its place, top first
+     * @private
+     */
+    _pmRayCandidate (drawable, id, index) {
+        const ray = this._pmRay;
+        if (id === ray.exclude || !drawable._visible || !usesHitbox(drawable) || drawable.pmHitboxOff) return;
+        if (!this.allowPrivateSkinAccess && drawable.skin.private) return;
+        if (!rayMeetsRect(ray.x, ray.y, ray.dx, ray.dy, ray.best, this._getTouchingCandidateBounds(drawable))) return;
+        const hit = __rayHit;
+        hit[0] = ray.length;
+        hit[1] = NaN; // stays NaN when nothing is met
+        Hitbox.rayPolygons(drawable.pmHitPolygons(), ray.x, ray.y, ray.dx, ray.dy, hit);
+        if (Number.isNaN(hit[1])) return;
+        if (hit[0] < ray.best || (hit[0] === ray.best && index < ray.index)) {
+            ray.best = hit[0];
+            ray.index = index;
+            ray.id = id;
+            ray.nx = hit[1];
+            ray.ny = hit[2];
+        }
+    }
+
+    /**
+     * Desktop fork (section 420): a ray. Where it first meets the hitbox of a visible costume of a list (or of any
+     * sprite), or a tile of a visible tile map. A large list asked about often in a frame is looked up in its
+     * touching grid (section 190), cell by cell along the ray.
+     * @param {number} x - start x (stage)
+     * @param {number} y - start y
+     * @param {number} dx - direction x (length 1)
+     * @param {number} dy - direction y
+     * @param {number} length - how far it reaches (0 or more; Infinity allowed)
+     * @param {?Array<int>} candidateIDs - the drawables it can meet; null for every drawable of the sprite layer
+     * @param {int} excludeID - a drawable it never meets (the asker), or -1
+     * @param {?Array<int>} mapIDs - tile maps' drawables it can meet
+     * @returns {?object} null when it meets nothing, else {distance, x, y, nx, ny (the surface's normal, facing the
+     *     ray), drawableID (-1 for a tile), mapID (-1 for a costume), column, row, tile}
+     */
+    pmRaycast (x, y, dx, dy, length, candidateIDs, excludeID, mapIDs) {
+        if (!(length >= 0) || !Number.isFinite(x) || !Number.isFinite(y) ||
+            !Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+        if (this._pmRay === null) {
+            this._pmRay = {x: 0, y: 0, dx: 0, dy: 0, length: 0, exclude: -1, best: 0, index: 0, id: -1, nx: 0, ny: 0};
+            this._pmRayGridTest = i => {
+                const grid = this._pmRayGrid;
+                this._pmRayCandidate(grid.drawables[i], grid.ids[i], i);
+                return this._pmRay.best;
+            };
+        }
+        const ray = this._pmRay;
+        ray.x = x;
+        ray.y = y;
+        ray.dx = dx;
+        ray.dy = dy;
+        ray.length = length;
+        ray.exclude = excludeID;
+        ray.best = length;
+        ray.index = Infinity;
+        ray.id = -1;
+        const ids = candidateIDs === null ? this._pmSpriteList() : candidateIDs;
+        let grid = null;
+        if (ids.length >= GRID_MIN_CANDIDATES && !this.pmNoTouchingGrid) {
+            grid = candidateIDs === null ? this._askTouchingGrid(ids, 'pmSprites') : this._askTouchingGrid(ids);
+            if (grid !== null && !this._readyTouchingGrid(grid, ids)) grid = null;
+        }
+        if (grid === null) {
+            for (let k = ids.length - 1, index = 0; k >= 0; k--, index++) {
+                const drawable = this._allDrawables[ids[k]];
+                if (drawable) this._pmRayCandidate(drawable, ids[k], index);
+            }
+        } else {
+            this._pmRayGrid = grid;
+            grid.queryRay(x, y, dx, dy, length, this._pmRayGridTest);
+            this._pmRayGrid = null;
+        }
+        const result = {
+            distance: ray.best,
+            x: 0,
+            y: 0,
+            nx: ray.nx,
+            ny: ray.ny,
+            drawableID: ray.id,
+            mapID: -1,
+            column: 0,
+            row: 0,
+            tile: 0
+        };
+        if (mapIDs) {
+            const hit = __rayHit;
+            for (let i = 0; i < mapIDs.length; i++) {
+                const map = this._allDrawables[mapIDs[i]];
+                if (!map || !map._visible || !map.skin || !map.skin.pmTilemap) continue;
+                map.updateMatrix();
+                hit[0] = result.distance;
+                if (map.skin.pmRay(map, x, y, dx, dy, hit)) {
+                    result.distance = hit[0];
+                    result.nx = hit[1];
+                    result.ny = hit[2];
+                    result.column = hit[3];
+                    result.row = hit[4];
+                    result.tile = hit[5];
+                    result.mapID = mapIDs[i];
+                    result.drawableID = -1;
+                }
+            }
+        }
+        if (result.drawableID === -1 && result.mapID === -1) return null;
+        result.x = x + (dx * result.distance);
+        result.y = y + (dy * result.distance);
+        return result;
+    }
+
     _unsnappedTouchingBounds (drawableID) {
         // _touchingBounds with the snapToint call removed.
         const drawable = this._allDrawables[drawableID];
@@ -2694,33 +2873,13 @@ class RenderWebGL extends EventEmitter {
      * @private
      */
     _gridCandidatesTouching (drawableID, candidateIDs) {
-        let grid = this._touchingGrids.get(candidateIDs[0]);
-        if (!grid) {
-            // Sprites that are gone leave their grid here; lists are few, so start over now and then.
-            if (this._touchingGrids.size >= 64) this._touchingGrids.clear();
-            grid = new TouchingGrid();
-            this._touchingGrids.set(candidateIDs[0], grid);
-        }
-        if (grid.epoch !== this._touchingEpoch) {
-            grid.active = grid.queries >= GRID_MIN_QUERIES;
-            grid.queries = 0;
-            grid.epoch = this._touchingEpoch;
-            grid.unusable = false;
-        }
-        grid.queries++;
-        if (grid.queries >= GRID_MIN_QUERIES) grid.active = true;
-        if (!grid.active || grid.unusable) return null;
-        if (this._touchingLog === null) this._touchingLog = [];
+        const grid = this._askTouchingGrid(candidateIDs);
+        if (grid === null) return null;
 
         // Like _candidatesTouching: nothing to do (and nothing prepared) when the asker has no bounds.
         const bounds = this._touchingBounds(drawableID);
         if (bounds === null) return [];
-        if (!this._syncTouchingGrid(grid, candidateIDs, grid.syncedEpoch === this._touchingEpoch)) {
-            grid.unusable = true;
-            grid.syncedEpoch = -1;
-            return null;
-        }
-        grid.syncedEpoch = this._touchingEpoch;
+        if (!this._readyTouchingGrid(grid, candidateIDs)) return null;
 
         const hits = grid.query(bounds);
         const result = [];
@@ -2733,6 +2892,52 @@ class RenderWebGL extends EventEmitter {
             result.push({id, drawable, intersection: Rectangle.intersect(bounds, grid.rects[i])});
         }
         return result;
+    }
+
+    /**
+     * Desktop fork (sections 190, 420): count a question about a list of candidates and give its touching grid when
+     * the list is asked about often enough in this frame to use one.
+     * @param {Array<int>} candidateIDs - the list (at least GRID_MIN_CANDIDATES).
+     * @param {*} key - what the grid is kept under: the list's first ID, or a name for a list of the renderer's own
+     * @return {?TouchingGrid} the grid, not yet brought up to date (_readyTouchingGrid); null: not used now.
+     * @private
+     */
+    _askTouchingGrid (candidateIDs, key = candidateIDs[0]) {
+        let grid = this._touchingGrids.get(key);
+        if (!grid) {
+            // Sprites that are gone leave their grid here; lists are few, so start over now and then.
+            if (this._touchingGrids.size >= 64) this._touchingGrids.clear();
+            grid = new TouchingGrid();
+            this._touchingGrids.set(key, grid);
+        }
+        if (grid.epoch !== this._touchingEpoch) {
+            grid.active = grid.queries >= GRID_MIN_QUERIES;
+            grid.queries = 0;
+            grid.epoch = this._touchingEpoch;
+            grid.unusable = false;
+        }
+        grid.queries++;
+        if (grid.queries >= GRID_MIN_QUERIES) grid.active = true;
+        if (!grid.active || grid.unusable) return null;
+        if (this._touchingLog === null) this._touchingLog = [];
+        return grid;
+    }
+
+    /**
+     * Desktop fork (sections 190, 420): bring a grid from _askTouchingGrid up to date.
+     * @param {TouchingGrid} grid - the grid.
+     * @param {Array<int>} candidateIDs - its list.
+     * @return {boolean} false if it can't be used (then not for the rest of this frame).
+     * @private
+     */
+    _readyTouchingGrid (grid, candidateIDs) {
+        if (!this._syncTouchingGrid(grid, candidateIDs, grid.syncedEpoch === this._touchingEpoch)) {
+            grid.unusable = true;
+            grid.syncedEpoch = -1;
+            return false;
+        }
+        grid.syncedEpoch = this._touchingEpoch;
+        return true;
     }
 
     /**

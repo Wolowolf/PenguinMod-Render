@@ -313,6 +313,121 @@ class TilemapSkin extends Skin {
     }
 
     /**
+     * Desktop fork (section 420): where a ray first reaches a tile of this map (a whole tile square, any tile the
+     * tileset has), stepping from tile to tile. Into `hit` when nearer than hit[0].
+     * @param {Drawable} drawable - the map's drawable, its CPU attributes up to date
+     * @param {number} x - ray start x (stage)
+     * @param {number} y - ray start y
+     * @param {number} dx - ray direction x (length 1)
+     * @param {number} dy - ray direction y
+     * @param {Array<number>} hit - [t, nx, ny, column, row, tile number]
+     * @returns {boolean} whether hit changed
+     */
+    pmRay (drawable, x, y, dx, dy, hit) {
+        const bounds = this._bounds;
+        const tileset = this._tileset;
+        const skin = this.pmTilesetSkin();
+        if (bounds === null || tileset === null || skin === null || this._size[0] === 0) return false;
+        const [columns, rows] = this._grid(skin.size);
+        const count = columns * rows;
+        if (count === 0) return false;
+        const across = this._size[0] / tileset.width;
+        const down = this._size[1] / tileset.height;
+        // tile coordinates as getLocalPosition works out texture coordinates (a 2D transform: no perspective)
+        const m = drawable._inverseMatrix;
+        const u0 = (0.5 - ((x * m[0]) + (y * m[4]) + m[12])) * across;
+        const v0 = (((x * m[1]) + (y * m[5]) + m[13]) + 0.5) * down;
+        const du = -((dx * m[0]) + (dy * m[4])) * across;
+        const dv = ((dx * m[1]) + (dy * m[5])) * down;
+        // the part of the ray over the map's area
+        let enter = 0;
+        let leave = hit[0];
+        let enterAxis = -1;
+        if (du === 0) {
+            if (!(u0 >= 0 && u0 <= across)) return false;
+        } else {
+            const a = (0 - u0) / du;
+            const b = (across - u0) / du;
+            const near = Math.min(a, b);
+            if (near > enter) {
+                enter = near;
+                enterAxis = 0;
+            }
+            leave = Math.min(leave, Math.max(a, b));
+        }
+        if (dv === 0) {
+            if (!(v0 >= 0 && v0 <= down)) return false;
+        } else {
+            const a = (0 - v0) / dv;
+            const b = (down - v0) / dv;
+            const near = Math.min(a, b);
+            if (near > enter) {
+                enter = near;
+                enterAxis = 1;
+            }
+            leave = Math.min(leave, Math.max(a, b));
+        }
+        if (!(enter <= leave) || !Number.isFinite(enter)) return false;
+        const lastColumn = Math.round(across) - 1;
+        const lastRow = Math.round(down) - 1;
+        let column = Math.min(lastColumn, Math.max(0, Math.floor(u0 + (enter * du))));
+        let row = Math.min(lastRow, Math.max(0, Math.floor(v0 + (enter * dv))));
+        const stepColumn = du > 0 ? 1 : -1;
+        const stepRow = dv > 0 ? 1 : -1;
+        const deltaU = du === 0 ? Infinity : Math.abs(1 / du);
+        const deltaV = dv === 0 ? Infinity : Math.abs(1 / dv);
+        let nextU = du === 0 ? Infinity : ((du > 0 ? column + 1 : column) - u0) / du;
+        let nextV = dv === 0 ? Infinity : ((dv > 0 ? row + 1 : row) - v0) / dv;
+        const firstColumn = bounds.x0 * this._layer.chunkSize;
+        const firstRow = bounds.y0 * this._layer.chunkSize;
+        let t = enter;
+        let axis = enterAxis;
+        const steps = lastColumn + lastRow + 3;
+        for (let step = 0; step < steps && t <= leave; step++) {
+            const value = this._layer.tileAt(column + firstColumn, row + firstRow);
+            const id = value & 0xffff;
+            if (id !== 0 && id <= count) {
+                if (!(t < hit[0])) return false;
+                let nx = -dx;
+                let ny = -dy;
+                if (axis !== -1) {
+                    // the tile edge it crossed: a line of constant column (axis 0) or row, its normal in stage space
+                    nx = axis === 0 ? -m[0] * across : m[1] * down;
+                    ny = axis === 0 ? -m[4] * across : m[5] * down;
+                    const length = Math.sqrt((nx * nx) + (ny * ny));
+                    nx /= length;
+                    ny /= length;
+                    if ((nx * dx) + (ny * dy) > 0) {
+                        nx = -nx;
+                        ny = -ny;
+                    }
+                }
+                hit[0] = t;
+                hit[1] = nx;
+                hit[2] = ny;
+                hit[3] = column + firstColumn;
+                hit[4] = row + firstRow;
+                hit[5] = id;
+                return true;
+            }
+            if (nextU < nextV) {
+                t = nextU;
+                nextU += deltaU;
+                column += stepColumn;
+                axis = 0;
+                if (column < 0 || column > lastColumn) break;
+            } else {
+                t = nextV;
+                nextV += deltaV;
+                row += stepRow;
+                axis = 1;
+                if (row < 0 || row > lastRow) break;
+            }
+        }
+        return false;
+    }
+
+    /**
      * @param {twgl.v3} vec - a point in this skin's texture coordinates
      * @param {twgl.v3} dst - gets the same point in the tileset's texture coordinates
      * @returns {?Skin} the tileset's skin; null when no tile pixel is there

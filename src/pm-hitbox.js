@@ -517,12 +517,131 @@ const pointInPolygon = (p, x, y) => {
     return true;
 };
 
+const pointInShape = (p, x, y) => (p.r ? nearestPoints(p, [x, y])[0] <= p.r + EPSILON : pointInPolygon(p, x, y));
+
 const pointInPolygons = (ps, x, y) => {
     for (let i = 0; i < ps.length; i++) {
-        const p = ps[i];
-        if (p.r ? nearestPoints(p, [x, y])[0] <= p.r + EPSILON : pointInPolygon(p, x, y)) return true;
+        if (pointInShape(ps[i], x, y)) return true;
     }
     return false;
+};
+
+/**
+ * Section 420: where a ray first crosses a segment, keeping the nearest so far in `hit` ([t, nx, ny]); the normal is
+ * the segment's, turned to face the ray.
+ * @param {number} x - ray start x
+ * @param {number} y - ray start y
+ * @param {number} dx - ray direction x (length 1)
+ * @param {number} dy - ray direction y
+ * @param {number} ax - segment start x
+ * @param {number} ay - segment start y
+ * @param {number} bx - segment end x
+ * @param {number} by - segment end y
+ * @param {Array<number>} hit - [t, nx, ny], changed when this crossing is nearer
+ */
+const raySegment = (x, y, dx, dy, ax, ay, bx, by, hit) => {
+    const ex = bx - ax;
+    const ey = by - ay;
+    const denominator = (dx * ey) - (dy * ex);
+    if (denominator === 0) return;
+    const wx = ax - x;
+    const wy = ay - y;
+    const t = ((wx * ey) - (wy * ex)) / denominator;
+    if (!(t >= 0 && t < hit[0])) return;
+    const u = ((wx * dy) - (wy * dx)) / denominator;
+    if (u < 0 || u > 1) return;
+    const length = Math.sqrt((ex * ex) + (ey * ey));
+    let nx = ey / length;
+    let ny = -ex / length;
+    if ((nx * dx) + (ny * dy) > 0) {
+        nx = -nx;
+        ny = -ny;
+    }
+    hit[0] = t;
+    hit[1] = nx;
+    hit[2] = ny;
+};
+
+/**
+ * Section 420: where a ray first enters a circle (it starts outside), into `hit` when nearer.
+ * @param {number} x - ray start x
+ * @param {number} y - ray start y
+ * @param {number} dx - ray direction x (length 1)
+ * @param {number} dy - ray direction y
+ * @param {number} cx - centre x
+ * @param {number} cy - centre y
+ * @param {number} r - radius
+ * @param {Array<number>} hit - [t, nx, ny]
+ */
+const rayCircle = (x, y, dx, dy, cx, cy, r, hit) => {
+    const ox = x - cx;
+    const oy = y - cy;
+    const b = (ox * dx) + (oy * dy);
+    const c = (ox * ox) + (oy * oy) - (r * r);
+    const discriminant = (b * b) - c;
+    if (discriminant < 0) return;
+    const t = -b - Math.sqrt(discriminant);
+    if (!(t >= 0 && t < hit[0])) return;
+    hit[0] = t;
+    hit[1] = (ox + (t * dx)) / r;
+    hit[2] = (oy + (t * dy)) / r;
+};
+
+/**
+ * Section 420: where a ray first meets a shape (a polygon of this file, a radius included), into `hit` when nearer
+ * than hit[0] (the ray's length to start with). A ray starting inside meets it at 0, facing back along the ray.
+ * @param {Array<number>} p - the shape
+ * @param {number} x - ray start x
+ * @param {number} y - ray start y
+ * @param {number} dx - ray direction x (length 1)
+ * @param {number} dy - ray direction y
+ * @param {Array<number>} hit - [t, nx, ny]
+ */
+const rayShape = (p, x, y, dx, dy, hit) => {
+    const n = p.length;
+    const r = p.r || 0;
+    if (r === 0 && n < 6) return;
+    if (pointInShape(p, x, y)) {
+        hit[0] = 0;
+        hit[1] = -dx;
+        hit[2] = -dy;
+        return;
+    }
+    if (r === 0) {
+        for (let i = 0; i < n; i += 2) {
+            const j = (i + 2) % n;
+            raySegment(x, y, dx, dy, p[i], p[i + 1], p[j], p[j + 1], hit);
+        }
+        return;
+    }
+    // Everything within r of the core: its corners' circles and its edges moved out by r on both sides
+    for (let i = 0; i < n; i += 2) rayCircle(x, y, dx, dy, p[i], p[i + 1], r, hit);
+    // a circle (one point) has no edge, a pill (two points) one, a polygon one per corner
+    const edges = n < 4 ? 0 : edgeCount(p);
+    for (let i = 0; i < edges; i += 2) {
+        const j = (i + 2) % n;
+        const ex = p[j] - p[i];
+        const ey = p[j + 1] - p[i + 1];
+        const length = Math.sqrt((ex * ex) + (ey * ey));
+        if (length === 0) continue;
+        const ox = (ey / length) * r;
+        const oy = (-ex / length) * r;
+        raySegment(x, y, dx, dy, p[i] + ox, p[i + 1] + oy, p[j] + ox, p[j + 1] + oy, hit);
+        raySegment(x, y, dx, dy, p[i] - ox, p[i + 1] - oy, p[j] - ox, p[j + 1] - oy, hit);
+    }
+};
+
+/**
+ * Section 420: where a ray first meets any of a drawable's polygons, into `hit` when nearer.
+ * @param {Array<Array<number>>} ps - polygons
+ * @param {number} x - ray start x
+ * @param {number} y - ray start y
+ * @param {number} dx - ray direction x (length 1)
+ * @param {number} dy - ray direction y
+ * @param {Array<number>} hit - [t, nx, ny]
+ */
+const rayPolygons = (ps, x, y, dx, dy, hit) => {
+    for (let i = 0; i < ps.length; i++) rayShape(ps[i], x, y, dx, dy, hit);
 };
 
 /**
@@ -720,6 +839,7 @@ module.exports = {
     shapesToPolygons,
     polygonsOverlap,
     pointInPolygons,
+    rayPolygons,
     polygonsTouchRect,
     polygonsDistance,
     deepestSeparation,

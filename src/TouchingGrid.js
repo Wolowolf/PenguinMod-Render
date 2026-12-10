@@ -260,6 +260,70 @@ class TouchingGrid {
         if (hits.length > 1) hits.sort((a, b) => a - b);
         return hits;
     }
+
+    /**
+     * Desktop fork (section 420): give a ray the placed candidates of the cells it crosses, nearest cells first, each
+     * candidate once, until the nearest hit so far comes before the next cell. A ray crossing more cells than there
+     * are candidates gets them all.
+     * @param {number} x - start x
+     * @param {number} y - start y
+     * @param {number} dx - direction x (length 1)
+     * @param {number} dy - direction y
+     * @param {number} length - how far it reaches
+     * @param {function(int): number} test - tests a candidate's index; answers the nearest hit so far (length: none)
+     */
+    queryRay (x, y, dx, dy, length, test) {
+        const size = this.size;
+        const crossed = ((Math.abs(dx) + Math.abs(dy)) * length / size) + 2;
+        if (!(crossed < this.length)) {
+            for (let i = 0; i < this.length; i++) {
+                if (this.rects[i] !== null) test(i);
+            }
+            return;
+        }
+        const {stamps, cells} = this;
+        const stamp = ++this.stamp;
+        let best = length;
+        for (let c = 0; c < this.big.length; c++) {
+            const i = this.big[c];
+            stamps[i] = stamp;
+            best = test(i);
+        }
+        // cells in grid units, not limited to the grid: the border cells hold what lies further out (see toCell)
+        const gx = (x / size) + (CELLS / 2);
+        const gy = (y / size) + (CELLS / 2);
+        let cx = Math.floor(gx);
+        let cy = Math.floor(gy);
+        const stepX = dx > 0 ? 1 : -1;
+        const stepY = dy > 0 ? 1 : -1;
+        const deltaX = dx === 0 ? Infinity : Math.abs(size / dx);
+        const deltaY = dy === 0 ? Infinity : Math.abs(size / dy);
+        let nextX = dx === 0 ? Infinity : ((dx > 0 ? cx + 1 - gx : gx - cx) * size) / Math.abs(dx);
+        let nextY = dy === 0 ? Infinity : ((dy > 0 ? cy + 1 - gy : gy - cy) * size) / Math.abs(dy);
+        for (let step = 0; step <= crossed; step++) {
+            const cell = cells[((cy < 0 ? 0 : (cy >= CELLS ? CELLS - 1 : cy)) * CELLS) +
+                (cx < 0 ? 0 : (cx >= CELLS ? CELLS - 1 : cx))];
+            if (cell !== null) {
+                for (let c = 0; c < cell.length; c++) {
+                    const i = cell[c];
+                    if (stamps[i] !== stamp) {
+                        stamps[i] = stamp;
+                        best = test(i);
+                    }
+                }
+            }
+            // the ray leaves this cell at `leave`: a hit before that can't be beaten by a later cell
+            const leave = nextX < nextY ? nextX : nextY;
+            if (best < leave || leave > length) return;
+            if (nextX < nextY) {
+                cx += stepX;
+                nextX += deltaX;
+            } else {
+                cy += stepY;
+                nextY += deltaY;
+            }
+        }
+    }
 }
 
 module.exports = TouchingGrid;

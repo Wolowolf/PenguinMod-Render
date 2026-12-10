@@ -694,16 +694,17 @@ class Drawable {
             for (let p = 0; p < shapes.length; p++) {
                 let source = shapes[p];
                 if (source.r && radiusScale === -1) {
-                    const ox = place(0, 0)[0];
-                    const oy = point[1];
-                    const ux = place(1, 0)[0] - ox;
-                    const uy = point[1] - oy;
-                    const vx = place(0, 1)[0] - ox;
-                    const vy = point[1] - oy;
+                    // Section 420: one costume unit along x and along y, read from the matrix itself: the difference
+                    // of two placed points (32-bit floats) lost so much precision away from the stage's middle
+                    // that turned circles were taken as stretched and drawn as polygons
+                    const ux = tm[0] / size[0];
+                    const uy = tm[1] / size[0];
+                    const vx = tm[4] / size[1];
+                    const vy = tm[5] / size[1];
                     const lu = Math.sqrt((ux * ux) + (uy * uy));
                     const lv = Math.sqrt((vx * vx) + (vy * vy));
-                    const even = Math.abs(lu - lv) <= 1e-6 * Math.max(lu, lv) &&
-                        Math.abs((ux * vx) + (uy * vy)) <= 1e-6 * lu * lv;
+                    const even = Math.abs(lu - lv) <= 1e-5 * Math.max(lu, lv) &&
+                        Math.abs((ux * vx) + (uy * vy)) <= 1e-5 * lu * lv;
                     radiusScale = even ? lu : 0;
                 }
                 if (source.r && radiusScale === 0) source = roundedToPolygon(source);
