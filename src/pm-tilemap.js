@@ -8,12 +8,17 @@
 //   bounds (null or the chunk rectangle {x0, y0, x1, y1} of every chunk with tiles), serial (changes when chunks are
 //   added or removed), tileAt(column, row) (tile number | turn << 16).
 // Turn bits, applied in this order: 4 swaps the tile's x and y, 2 flips it upside down, 1 flips it left-right.
+// Section 424: animated tiles. A frame table (FRAMES_SIZE x FRAMES_SIZE texels, one per tile number, R, G = frame)
+// gives each tile number the frame it shows, added to it before the tileset is read: set by the VM only when a frame
+// changes (setTileFrame), sent to the graphics card one texel each, read by the shader only while a frame is not 0.
+// Touching reads the same frames; reported tile numbers (pmTileAt, rays) stay the ones placed.
 const twgl = require('twgl.js');
 
 const Skin = require('./Skin');
 
 const __tilesetPoint = twgl.v3.create();
 const NEAREST_INSET = 1e-3;
+const FRAMES_SIZE = 256;
 
 class TilemapSkin extends Skin {
     /**
@@ -34,6 +39,12 @@ class TilemapSkin extends Skin {
         this._smooth = false;
         // chunk -> {texture, version}
         this._gpu = new Map();
+        // the frame table: null until a tile is animated; how many tile numbers show a frame other than 0; tile
+        // numbers whose frame the graphics card does not have yet
+        this._frames = null;
+        this._framesShown = 0;
+        this._framesPending = [];
+        this._framesTexture = null;
         /** Filled by pmVisibleChunks: each chunk on screen's index texture and model matrix. */
         this.pmChunkTextures = [];
         this.pmChunkMatrices = [];
@@ -45,7 +56,10 @@ class TilemapSkin extends Skin {
             u_tileSize: [0, 0, 0, 0],
             // how far inside a tile it is sampled, as a part of the tile
             u_tileInset: [0, 0],
-            u_chunkTiles: layer.chunkSize
+            u_chunkTiles: layer.chunkSize,
+            // the frame table (any texture while no tile shows a frame other than 0) and whether one does
+            u_tileFrames: null,
+            u_tileAnimated: 0
         });
         // touching color reads colors through the silhouette; touching itself goes through isTouchingNearest/Linear
         this._silhouette = {
@@ -62,6 +76,8 @@ class TilemapSkin extends Skin {
         const gl = this._renderer.gl;
         for (const entry of this._gpu.values()) gl.deleteTexture(entry.texture);
         this._gpu.clear();
+        if (this._framesTexture) gl.deleteTexture(this._framesTexture);
+        this._framesTexture = null;
         super.dispose();
     }
 
@@ -101,6 +117,76 @@ class TilemapSkin extends Skin {
      */
     setSmooth (smooth) {
         this._smooth = smooth;
+    }
+
+    /**
+     * @param {int} number - a tile number (1..65535)
+     * @param {int} frame - the frame it shows (0..65535): that many tile numbers on
+     */
+    setTileFrame (number, frame) {
+        if (this._frames === null) {
+            if (frame === 0) return;
+            this._frames = new Uint8Array(FRAMES_SIZE * FRAMES_SIZE * 4);
+        }
+        const frames = this._frames;
+        const i = number * 4;
+        const old = frames[i] | (frames[i + 1] << 8);
+        if (old === frame) return;
+        if ((old === 0) !== (frame === 0)) this._framesShown += frame === 0 ? -1 : 1;
+        frames[i] = frame & 0xff;
+        frames[i + 1] = frame >> 8;
+        this._framesPending.push(number);
+    }
+
+    /**
+     * @param {int} number - a tile number
+     * @returns {int} the tile number it shows now (more than the tileset has: nothing)
+     */
+    pmShownTile (number) {
+        const frames = this._frames;
+        return frames === null ? number : number + (frames[number * 4] | (frames[(number * 4) + 1] << 8));
+    }
+
+    /**
+     * @param {WebGLRenderingContext} gl - the context
+     * @returns {WebGLTexture} the frame table, the frames that changed sent
+     */
+    _framesTable (gl) {
+        if (this._framesTexture === null) {
+            this._framesTexture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, this._framesTexture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, FRAMES_SIZE, FRAMES_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                this._frames);
+            this._framesPending.length = 0;
+        } else if (this._framesPending.length) {
+            gl.bindTexture(gl.TEXTURE_2D, this._framesTexture);
+            const frames = this._frames;
+            const pending = this._framesPending;
+            let first = FRAMES_SIZE;
+            let last = 0;
+            for (let i = 0; i < pending.length; i++) {
+                const row = pending[i] >> 8;
+                if (row < first) first = row;
+                if (row > last) last = row;
+            }
+            if (pending.length > 4 * (last - first + 1)) {
+                // many in few rows: those rows at once
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, first, FRAMES_SIZE, last - first + 1, gl.RGBA, gl.UNSIGNED_BYTE,
+                    frames.subarray(first * FRAMES_SIZE * 4, (last + 1) * FRAMES_SIZE * 4));
+            } else {
+                for (let i = 0; i < pending.length; i++) {
+                    const number = pending[i];
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, number & 0xff, number >> 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE,
+                        frames.subarray(number * 4, (number * 4) + 4));
+                }
+            }
+            pending.length = 0;
+        }
+        return this._framesTexture;
     }
 
     /**
@@ -178,6 +264,8 @@ class TilemapSkin extends Skin {
             uniforms.u_tileInset[0] = this._smooth ? 0.5 / Math.max(1, tileset.width * texels) : NEAREST_INSET;
             uniforms.u_tileInset[1] = this._smooth ? 0.5 / Math.max(1, tileset.height * texels) : NEAREST_INSET;
         }
+        uniforms.u_tileAnimated = this._framesShown > 0 ? 1 : 0;
+        uniforms.u_tileFrames = this._frames === null ? uniforms.u_skin : this._framesTable(this._renderer.gl);
         return uniforms;
     }
 
@@ -386,7 +474,8 @@ class TilemapSkin extends Skin {
         for (let step = 0; step < steps && t <= leave; step++) {
             const value = this._layer.tileAt(column + firstColumn, row + firstRow);
             const id = value & 0xffff;
-            if (id !== 0 && id <= count) {
+            // a whole square wherever a tile shows (section 424: its frame); the number placed is reported
+            if (id !== 0 && this.pmShownTile(id) <= count) {
                 if (!(t < hit[0])) return false;
                 let nx = -dx;
                 let ny = -dy;
@@ -434,8 +523,9 @@ class TilemapSkin extends Skin {
      */
     _tilesetPoint (vec, dst) {
         const value = this.pmTileAt(vec);
-        const id = value & 0xffff;
-        if (id === 0) return null;
+        const placed = value & 0xffff;
+        if (placed === 0) return null;
+        const id = this.pmShownTile(placed);
         const skin = this.pmTilesetSkin();
         if (!skin) return null;
         const tileset = this._tileset;

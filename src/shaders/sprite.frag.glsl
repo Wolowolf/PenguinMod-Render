@@ -71,6 +71,9 @@ uniform highp vec4 u_tileGrid;
 uniform highp vec4 u_tileSize;
 uniform highp vec2 u_tileInset;
 uniform highp float u_chunkTiles;
+// section 424: the frame each tile number shows (256 x 256, R, G), read only while u_tileAnimated is 1
+uniform sampler2D u_tileFrames;
+uniform highp float u_tileAnimated;
 varying highp vec2 v_texCoord;
 #elif !defined(DRAW_MODE_background)
 varying vec2 v_texCoord;
@@ -158,6 +161,10 @@ vec4 pmTilePixel (highp vec2 coord)
 	highp vec4 index = texture2D(u_tileIndex, (cell + 0.5) / u_chunkTiles);
 	highp float id = floor(index.r * 255.0 + 0.5) + floor(index.g * 255.0 + 0.5) * 256.0;
 	if (id < 0.5) return vec4(0.0);
+	if (u_tileAnimated > 0.5) {
+		highp vec4 frame = texture2D(u_tileFrames, (vec2(mod(id, 256.0), floor(id / 256.0)) + 0.5) / 256.0);
+		id += floor(frame.r * 255.0 + 0.5) + floor(frame.g * 255.0 + 0.5) * 256.0;
+	}
 	highp float turn = floor(index.b * 255.0 + 0.5);
 	highp vec2 within = clamp(local - cell, 0.0, 1.0);
 	if (turn >= 4.0) {

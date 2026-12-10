@@ -1079,6 +1079,19 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
+     * Desktop fork (section 424): animated tiles changed frame; touching answers about the map are made again.
+     * @param {int} drawableID - the tilemap's drawable
+     * @param {Array<int>} changes - tile number, frame (0..65535: that many tile numbers on), tile number, frame, ...
+     */
+    pmSetTileFrames (drawableID, changes) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable || !drawable.skin || !drawable.skin.pmTilemap) return;
+        for (let i = 0; i + 1 < changes.length; i += 2) drawable.skin.setTileFrame(changes[i], changes[i + 1]);
+        drawable._clearTouchingCache();
+        this.dirty = true;
+    }
+
+    /**
      * Desktop fork (section 419): move a drawable to the front of another layer group.
      * @param {int} drawableID - the drawable
      * @param {string} fromGroup - the group it is in
