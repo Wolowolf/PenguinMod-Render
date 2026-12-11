@@ -18,6 +18,11 @@
 // Section 431: tile hitboxes. A tile touches, pushes and stops rays by its own shapes: the parts of the tileset
 // costume's own hitbox shapes (hitbox mode in the costume editor) inside the tile's cell, turned with the tile; a tile
 // with no shape in its cell (or a tileset with an automatic hitbox) is a whole square. No pixels are read.
+// Section 433: joined tiles. Touching the map and "move out of" use the solid tiles' shapes joined per chunk (_chunkPieces):
+// two shapes that share one whole side become one when the joined shape has no inward corner (a row of squares a
+// long box, equal rows one rectangle, a half-square triangle lying on a square one slope), so fewer shapes are tested
+// and nothing catches on the seams inside a piece. Kept per chunk until its tiles, the solid tile numbers
+// (layer.solidVersion), the shown frames or the tileset's shapes change; the layer gives chunks by chunkAt(cx, cy).
 const twgl = require('twgl.js');
 
 const Skin = require('./Skin');
@@ -71,6 +76,117 @@ const signedArea = p => {
     }
     return area / 2;
 };
+// Section 433: shape points this close to a whole number are taken as that number, so the sides of neighbouring tiles
+// meet exactly; side keys are rounded to this step
+const SNAP = 1e-6;
+const snap = value => {
+    const whole = Math.round(value);
+    return Math.abs(value - whole) < SNAP ? whole : value;
+};
+const pointKey = (x, y) => `${Math.round(x / SNAP)},${Math.round(y / SNAP)}`;
+
+/**
+ * Section 433: a polygon without its corners that lie on a straight line (or repeat), or null when one of its corners
+ * points inwards. Counter-clockwise in the coordinates given (positive signedArea).
+ * @param {Array<number>} p - the polygon
+ * @returns {?Array<number>} the cleaned convex polygon
+ */
+const convexOrNull = p => {
+    let points = p;
+    for (let changed = true; changed && points.length >= 6;) {
+        changed = false;
+        const n = points.length;
+        for (let i = 0; i < n; i += 2) {
+            const a = (i + n - 2) % n;
+            const b = (i + 2) % n;
+            const ex = points[i] - points[a];
+            const ey = points[i + 1] - points[a + 1];
+            const fx = points[b] - points[i];
+            const fy = points[b + 1] - points[i + 1];
+            const cross = (ex * fy) - (ey * fx);
+            const scale = Math.hypot(ex, ey) * Math.hypot(fx, fy);
+            if (scale === 0 || Math.abs(cross) <= 1e-9 * scale) {
+                // a repeated corner or one on a straight side: drop it
+                points = points.slice(0, i).concat(points.slice(i + 2));
+                changed = true;
+                break;
+            }
+            if (cross < 0) return null;
+        }
+    }
+    return points.length >= 6 ? points : null;
+};
+
+/**
+ * Section 433: join convex polygons (counter-clockwise) that share one whole side, while the joined shape is still
+ * convex, until no pair is left to join.
+ * @param {Array<{points: Array<number>, cells: Array<int>, own: boolean}>} pieces - the shapes and the cells they cover
+ * @returns {Array<object>} the joined pieces (same form)
+ */
+const joinPieces = pieces => {
+    const sides = new Map();
+    const sideKey = (p, i) => {
+        const j = (i + 2) % p.length;
+        return `${pointKey(p[i], p[i + 1])}>${pointKey(p[j], p[j + 1])}`;
+    };
+    const add = piece => {
+        const p = piece.points;
+        for (let i = 0; i < p.length; i += 2) sides.set(sideKey(p, i), piece);
+    };
+    const remove = piece => {
+        const p = piece.points;
+        for (let i = 0; i < p.length; i += 2) {
+            const key = sideKey(p, i);
+            if (sides.get(key) === piece) sides.delete(key);
+        }
+    };
+    for (const piece of pieces) add(piece);
+    const stack = pieces.slice().reverse();
+    while (stack.length > 0) {
+        const piece = stack.pop();
+        if (piece.gone) continue;
+        const a = piece.points;
+        for (let i = 0; i < a.length; i += 2) {
+            const j = (i + 2) % a.length;
+            const other = sides.get(`${pointKey(a[j], a[j + 1])}>${pointKey(a[i], a[i + 1])}`);
+            if (!other || other === piece || other.gone) continue;
+            // a's side i -> j is other's side j -> i: a from its corner j round to i, then other's corners between
+            const b = other.points;
+            let k = 0;
+            const keyJ = pointKey(a[j], a[j + 1]);
+            while (k < b.length && pointKey(b[k], b[k + 1]) !== keyJ) k += 2;
+            if (k >= b.length) continue;
+            const joined = [];
+            for (let s = 0; s < a.length; s += 2) {
+                const at = (j + s) % a.length;
+                joined.push(a[at], a[at + 1]);
+            }
+            for (let s = 4; s < b.length; s += 2) {
+                const at = (k + s) % b.length;
+                joined.push(b[at], b[at + 1]);
+            }
+            const points = convexOrNull(joined);
+            if (points === null) continue;
+            remove(piece);
+            remove(other);
+            piece.gone = true;
+            other.gone = true;
+            const merged = {points, cells: piece.cells.concat(other.cells), own: piece.own || other.own};
+            add(merged);
+            stack.push(merged);
+            break;
+        }
+    }
+    const out = [];
+    for (const piece of sides.values()) {
+        if (!piece.seen) {
+            piece.seen = true;
+            out.push(piece);
+        }
+    }
+    return out;
+};
+
 const NEAREST_INSET = 1e-3;
 const FRAMES_SIZE = 256;
 
@@ -98,6 +214,13 @@ class TilemapSkin extends Skin {
         this._frames = null;
         this._framesShown = 0;
         this._framesPending = [];
+        // Section 433: changes with every shown frame change; chunk -> its joined solid shapes (_chunkPieces); the stage
+        // shapes of the pieces are kept for the map's last place (_pieceFrameKey)
+        this._framesVersion = 0;
+        this._pieces = new Map();
+        this._pieceFrameKey = null;
+        this._pieceFrameSerial = 0;
+        this._pieceStamp = 0;
         this._framesTexture = null;
         /** Filled by pmVisibleChunks: each chunk on screen's index texture and model matrix. */
         this.pmChunkTextures = [];
@@ -127,6 +250,7 @@ class TilemapSkin extends Skin {
         const gl = this._renderer.gl;
         for (const entry of this._gpu.values()) gl.deleteTexture(entry.texture);
         this._gpu.clear();
+        this._pieces.clear();
         if (this._framesTexture) gl.deleteTexture(this._framesTexture);
         this._framesTexture = null;
         super.dispose();
@@ -187,6 +311,7 @@ class TilemapSkin extends Skin {
         frames[i] = frame & 0xff;
         frames[i + 1] = frame >> 8;
         this._framesPending.push(number);
+        this._framesVersion++;
     }
 
     /**
@@ -253,6 +378,9 @@ class TilemapSkin extends Skin {
                     gl.deleteTexture(entry.texture);
                     this._gpu.delete(chunk);
                 }
+            }
+            for (const chunk of this._pieces.keys()) {
+                if (layer.chunks.get(chunk.key) !== chunk) this._pieces.delete(chunk);
             }
         }
         this._updateSize();
@@ -802,7 +930,217 @@ class TilemapSkin extends Skin {
      * @returns {boolean} touching
      */
     pmTouches (drawable, mine) {
-        return this._touchTiles(drawable, mine, true, () => true);
+        return this._touchPieces(drawable, mine, () => true);
+    }
+
+    /**
+     * Section 433: a chunk's solid tiles as joined shapes, in tile coordinates inside the chunk (0..chunkSize, y down);
+     * made again when the chunk, the solid tile numbers, the shown frames or the tileset's shapes changed.
+     * @param {object} chunk - the layer's chunk
+     * @param {int} count - how many tiles the tileset has
+     * @returns {object} {pieces: [{points, cells, own}], cellPieces: per cell its pieces or undefined}
+     */
+    _chunkPieces (chunk, count) {
+        const layer = this._layer;
+        const skin = this.pmTilesetSkin();
+        const shapes = skin ? skin.pmHitPolys : null;
+        const width = skin ? skin.size[0] : 0;
+        const height = skin ? skin.size[1] : 0;
+        let entry = this._pieces.get(chunk);
+        if (entry && entry.version === chunk.version && entry.solid === layer.solidVersion &&
+            entry.frames === this._framesVersion && entry.tileset === this._tileset && entry.skin === skin &&
+            entry.shapes === shapes && entry.width === width && entry.height === height && entry.count === count) {
+            return entry;
+        }
+        const size = layer.chunkSize;
+        const data = chunk.data;
+        // each cell: 0 empty or not solid, 1 a square, 2 own shapes, 3 a square next to own shapes (joined with them)
+        const kinds = new Uint8Array(size * size);
+        const owns = new Array(size * size);
+        for (let cell = 0; cell < size * size; cell++) {
+            const i = cell * 4;
+            const value = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16);
+            if (!this._solidTile(value, count)) continue;
+            const own = this._cellShapes(this.pmShownTile(value & 0xffff));
+            kinds[cell] = own === null ? 1 : 2;
+            owns[cell] = own;
+        }
+        for (let cell = 0; cell < size * size; cell++) {
+            if (kinds[cell] !== 2) continue;
+            const column = cell % size;
+            if (column > 0 && kinds[cell - 1] === 1) kinds[cell - 1] = 3;
+            if (column < size - 1 && kinds[cell + 1] === 1) kinds[cell + 1] = 3;
+            if (cell >= size && kinds[cell - size] === 1) kinds[cell - size] = 3;
+            if (cell + size < size * size && kinds[cell + size] === 1) kinds[cell + size] = 3;
+        }
+        // the plain squares: rows of squares as boxes, a box grown downwards while the next row has the same one
+        const pieces = [];
+        let open = new Map();
+        for (let row = 0; row < size; row++) {
+            const next = new Map();
+            for (let column = 0; column < size; column++) {
+                if (kinds[(row * size) + column] !== 1) continue;
+                const first = column;
+                while (column + 1 < size && kinds[(row * size) + column + 1] === 1) column++;
+                const key = (first * size) + column;
+                let box = open.get(key);
+                if (box) {
+                    box.points[5] = row + 1;
+                    box.points[7] = row + 1;
+                } else {
+                    box = {points: [first, row, column + 1, row, column + 1, row + 1, first, row + 1], cells: [], own: false};
+                    pieces.push(box);
+                }
+                for (let c = first; c <= column; c++) box.cells.push((row * size) + c);
+                next.set(key, box);
+            }
+            open = next;
+        }
+        // own shapes and the squares beside them: joined side by side
+        const start = [];
+        const square = [0, 0, 1, 0, 1, 1, 0, 1];
+        for (let row = 0; row < size; row++) {
+            for (let column = 0; column < size; column++) {
+                const cell = (row * size) + column;
+                const kind = kinds[cell];
+                if (kind < 2) continue;
+                const own = kind === 2 ? owns[cell] : null;
+                const i = cell * 4;
+                const turn = data[i + 2];
+                const sources = own === null ? [square] : own;
+                for (let s = 0; s < sources.length; s++) {
+                    const source = sources[s];
+                    const points = new Array(source.length);
+                    for (let k = 0; k < source.length; k += 2) {
+                        // as _tilePolygons: the cell point back into the placed tile
+                        let sx = source[k];
+                        let sy = source[k + 1];
+                        if (turn & 1) sx = 1 - sx;
+                        if (turn & 2) sy = 1 - sy;
+                        if (turn & 4) [sx, sy] = [sy, sx];
+                        points[k] = snap(column + sx);
+                        points[k + 1] = snap(row + sy);
+                    }
+                    if (signedArea(points) < 0) {
+                        for (let a = 0, b = points.length - 2; a < b; a += 2, b -= 2) {
+                            [points[a], points[b]] = [points[b], points[a]];
+                            [points[a + 1], points[b + 1]] = [points[b + 1], points[a + 1]];
+                        }
+                    }
+                    const clean = convexOrNull(points);
+                    if (clean !== null) start.push({points: clean, cells: [cell], own: own !== null});
+                }
+            }
+        }
+        for (const piece of joinPieces(start)) pieces.push(piece);
+        const cellPieces = new Array(size * size);
+        for (const piece of pieces) {
+            piece.stage = null;
+            piece.stamp = 0;
+            piece.stageSerial = -1;
+            for (const cell of piece.cells) {
+                if (cellPieces[cell] === undefined) cellPieces[cell] = [piece];
+                else if (!cellPieces[cell].includes(piece)) cellPieces[cell].push(piece);
+            }
+        }
+        entry = {version: chunk.version, solid: layer.solidVersion, frames: this._framesVersion,
+            tileset: this._tileset, skin, shapes, width, height, count, pieces, cellPieces};
+        this._pieces.set(chunk, entry);
+        return entry;
+    }
+
+    /**
+     * Section 433: start using the map's place f: the pieces' stage shapes made for another place are made again.
+     * @param {object} f - from _frame
+     */
+    _usePieceFrame (f) {
+        const k = this._pieceFrameKey;
+        if (k !== null && k[0] === f.u0 && k[1] === f.ux && k[2] === f.uy && k[3] === f.v0 && k[4] === f.vx &&
+            k[5] === f.vy && k[6] === f.firstColumn && k[7] === f.firstRow) return;
+        this._pieceFrameKey = [f.u0, f.ux, f.uy, f.v0, f.vx, f.vy, f.firstColumn, f.firstRow];
+        this._pieceFrameSerial++;
+    }
+
+    /**
+     * Section 433: a piece's shape on the stage, kept while the map stays where it is (_usePieceFrame first).
+     * @param {object} f - from _frame
+     * @param {object} chunk - the piece's chunk
+     * @param {object} piece - from _chunkPieces
+     * @returns {Array<number>} the polygon (counter-clockwise, y up)
+     */
+    _pieceOnStage (f, chunk, piece) {
+        if (piece.stageSerial === this._pieceFrameSerial) return piece.stage;
+        const size = this._layer.chunkSize;
+        const baseU = (chunk.cx * size) - f.firstColumn - f.u0;
+        const baseV = (chunk.cy * size) - f.firstRow - f.v0;
+        const p = piece.points;
+        const out = new Array(p.length);
+        for (let k = 0; k < p.length; k += 2) {
+            const u = baseU + p[k];
+            const v = baseV + p[k + 1];
+            out[k] = ((f.vy * u) - (f.uy * v)) / f.det;
+            out[k + 1] = ((f.ux * v) - (f.vx * u)) / f.det;
+        }
+        if (signedArea(out) < 0) {
+            for (let a = 0, b = out.length - 2; a < b; a += 2, b -= 2) {
+                [out[a], out[b]] = [out[b], out[a]];
+                [out[a + 1], out[b + 1]] = [out[b + 1], out[a + 1]];
+            }
+        }
+        piece.stage = out;
+        piece.stageSerial = this._pieceFrameSerial;
+        return out;
+    }
+
+    /**
+     * Section 433: visit the joined solid shapes that polygons (a sprite's hitbox, stage coordinates) touch.
+     * @param {Drawable} drawable - the map's drawable, its matrix up to date
+     * @param {Array<Array<number>>} mine - the polygons
+     * @param {function} visit - (my polygon, the piece's polygon): true stops
+     * @returns {boolean} whether a visit stopped it
+     */
+    _touchPieces (drawable, mine, visit) {
+        if (mine.length === 0) return false;
+        const f = this._frame(drawable);
+        if (f === null) return false;
+        const [c0, c1, r0, r1] = this._tilesUnder(f, Hitbox.polygonsBox(mine));
+        if (c0 > c1 || r0 > r1) return false;
+        this._usePieceFrame(f);
+        // each piece once per question: the pieces of the cells under the polygons (a piece lies inside its cells)
+        const stamp = ++this._pieceStamp;
+        const layer = this._layer;
+        const size = layer.chunkSize;
+        const left = c0 + f.firstColumn;
+        const right = c1 + f.firstColumn;
+        const top = r0 + f.firstRow;
+        const bottom = r1 + f.firstRow;
+        for (let cy = Math.floor(top / size); cy <= Math.floor(bottom / size); cy++) {
+            for (let cx = Math.floor(left / size); cx <= Math.floor(right / size); cx++) {
+                const chunk = layer.chunkAt(cx, cy);
+                if (!chunk || chunk.count === 0) continue;
+                const ox = cx * size;
+                const oy = cy * size;
+                const {cellPieces} = this._chunkPieces(chunk, f.count);
+                const rowEnd = Math.min(bottom - oy, size - 1);
+                const columnEnd = Math.min(right - ox, size - 1);
+                for (let row = Math.max(top - oy, 0); row <= rowEnd; row++) {
+                    for (let column = Math.max(left - ox, 0); column <= columnEnd; column++) {
+                        const list = cellPieces[(row * size) + column];
+                        if (list === undefined) continue;
+                        for (let p = 0; p < list.length; p++) {
+                            const piece = list[p];
+                            if (piece.stamp === stamp) continue;
+                            piece.stamp = stamp;
+                            const polygon = this._pieceOnStage(f, chunk, piece);
+                            for (let i = 0; i < mine.length; i++) {
+                                if (Hitbox.shapesTouch(mine[i], polygon) && visit(mine[i], polygon)) return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -813,7 +1151,7 @@ class TilemapSkin extends Skin {
      */
     pmTouchPoint (drawable, mine) {
         let point = null;
-        this._touchTiles(drawable, mine, true, (value, a, b) => {
+        this._touchPieces(drawable, mine, (a, b) => {
             point = Hitbox.overlapPoint(a, b);
             return true;
         });
@@ -877,17 +1215,39 @@ class TilemapSkin extends Skin {
         let y = 0;
         let first = null;
         let firstDepth = 0;
+        // Section 433: the joined pieces a solid tile belongs to (null: a lone square, pushed through its open sides)
+        const size = layer.chunkSize;
+        this._usePieceFrame(f);
+        const piecesOf = (column, row) => {
+            const c = column + firstColumn;
+            const r = row + firstRow;
+            const chunk = layer.chunkAt(Math.floor(c / size), Math.floor(r / size));
+            if (!chunk) return null;
+            const cell = ((r - (chunk.cy * size)) * size) + (c - (chunk.cx * size));
+            const list = this._chunkPieces(chunk, count).cellPieces[cell];
+            if (!list || !list.some(piece => piece.own)) return null;
+            return {chunk, list};
+        };
         for (let pass = 0; pass < 8; pass++) {
+            const done = new Set();
             // the tiles under the moved polygons' box
             const [c0, c1, r0, r1] = this._tilesUnder(f, [box[0] + x, box[1] + y, box[2] + x, box[3] + y]);
             let moved = false;
             for (let row = r0; row <= r1; row++) {
                 for (let column = c0; column <= c1; column++) {
                     if (!solid(column, row)) continue;
-                    // Section 431: a tile with its own shapes pushes out the shortest way from its deepest overlap
-                    const tile = this._tilePolygons(f, column, row, layer.tileAt(column + firstColumn, row + firstRow));
-                    if (tile.own) {
-                        const s = Hitbox.deepestSeparation(mine, tile.polygons, x, y);
+                    // Section 431: a tile with its own shapes pushes out the shortest way from its deepest overlap;
+                    // section 433: by the joined pieces it belongs to (a square joined with one too), each once a pass
+                    const owner = piecesOf(column, row);
+                    if (owner !== null) {
+                        const polygons = [];
+                        for (const piece of owner.list) {
+                            if (done.has(piece)) continue;
+                            done.add(piece);
+                            polygons.push(this._pieceOnStage(f, owner.chunk, piece));
+                        }
+                        if (polygons.length === 0) continue;
+                        const s = Hitbox.deepestSeparation(mine, polygons, x, y);
                         if (s === null) continue;
                         x += s[0];
                         y += s[1];
