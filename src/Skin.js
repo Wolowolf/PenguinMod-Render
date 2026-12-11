@@ -282,19 +282,6 @@ class Skin {
 
     /**
      * Does this point touch an opaque or translucent point on this skin?
-     * Nearest Neighbor version
-     * The caller is responsible for ensuring this skin's silhouette is up-to-date.
-     * @see updateSilhouette
-     * @see Drawable.updateCPURenderAttributes
-     * @param {twgl.v3} vec A texture coordinate.
-     * @return {boolean} Did it touch?
-     */
-    isTouchingNearest (vec) {
-        return this._silhouette.isTouchingNearest(vec);
-    }
-
-    /**
-     * Does this point touch an opaque or translucent point on this skin?
      * Linear Interpolation version
      * The caller is responsible for ensuring this skin's silhouette is up-to-date.
      * @see updateSilhouette

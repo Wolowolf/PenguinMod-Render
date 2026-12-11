@@ -6,15 +6,7 @@
 
 const twgl = require('twgl.js');
 
-const {rgbToHsv, hsvToRgb} = require('./util/color-conversions');
 const ShaderManager = require('./ShaderManager');
-const decimalToRgb = (decimal) => {
-    const a = (decimal >> 24) & 0xFF;
-    const r = (decimal >> 16) & 0xFF;
-    const g = (decimal >> 8) & 0xFF;
-    const b = decimal & 0xFF;
-    return { r: r, g: g, b: b, a: a > 0 ? a : 255 };
-}
 
 /**
  * A texture coordinate is between 0 and 1. 0.5 is the center position.
@@ -28,129 +20,7 @@ const CENTER_X = 0.5;
  */
 const CENTER_Y = 0.5;
 
-/**
- * Reused memory location for storing an HSV color value.
- * @type {Array<number>}
- */
-const __hsv = [0, 0, 0];
-
 class EffectTransform {
-
-    /**
-     * Transform a color in-place given the drawable's effect uniforms.  Will apply
-     * Ghost and Color and Brightness effects.
-     * @param {Drawable} drawable The drawable to get uniforms from.
-     * @param {Uint8ClampedArray} inOutColor The color to transform.
-     * @param {number} [effectMask] A bitmask for which effects to use. Optional.
-     * @returns {Uint8ClampedArray} dst filled with the transformed color
-     */
-    static transformColor (drawable, inOutColor, effectMask) {
-        // If the color is fully transparent, don't bother attempting any transformations.
-        if (inOutColor[3] === 0) {
-            return inOutColor;
-        }
-
-        let effects = drawable.enabledEffects;
-        if (typeof effectMask === 'number') effects &= effectMask;
-        const uniforms = drawable.getUniforms();
-
-        const enableColor = (effects & ShaderManager.EFFECT_INFO.color.mask) !== 0;
-        const enableSaturation = (effects & ShaderManager.EFFECT_INFO.saturation.mask) !== 0;
-        const enableBrightness = (effects & ShaderManager.EFFECT_INFO.brightness.mask) !== 0;
-        const enableTintColor = (effects & ShaderManager.EFFECT_INFO.tintColor.mask) !== 0;
-
-        if (enableColor || enableSaturation || enableBrightness || enableTintColor) {
-            // gl_FragColor.rgb /= gl_FragColor.a + epsilon;
-            // Here, we're dividing by the (previously pre-multiplied) alpha to ensure HSV is properly calculated
-            // for partially transparent pixels.
-            // epsilon is present in the shader because dividing by 0 (fully transparent pixels) messes up calculations.
-            // We're doing this with a Uint8ClampedArray here, so dividing by 0 just gives 255. We're later multiplying
-            // by 0 again, so it won't affect results.
-            const alpha = inOutColor[3] / 255;
-            inOutColor[0] /= alpha;
-            inOutColor[1] /= alpha;
-            inOutColor[2] /= alpha;
-
-            if (enableColor) {
-                // vec3 hsv = convertRGB2HSV(gl_FragColor.xyz);
-                const hsv = rgbToHsv(inOutColor, __hsv);
-
-                // this code forces grayscale values to be slightly saturated
-                // so that some slight change of hue will be visible
-		
-		        // pm: this usually ends up looking ugly in menus and such, so dont do this actually
-		        // 	   this might be reverted to do this again though if it is genuinely better
-
-                // // const float minLightness = 0.11 / 2.0;
-                // const minV = 0.11 / 2.0;
-                // // const float minSaturation = 0.09;
-                // const minS = 0.09;
-                // // if (hsv.z < minLightness) hsv = vec3(0.0, 1.0, minLightness);
-                // if (hsv[2] < minV) {
-                //     hsv[0] = 0;
-                //     hsv[1] = 1;
-                //     hsv[2] = minV;
-                // // else if (hsv.y < minSaturation) hsv = vec3(0.0, minSaturation, hsv.z);
-                // } else if (hsv[1] < minS) {
-                //     hsv[0] = 0;
-                //     hsv[1] = minS;
-                // }
-
-                // hsv.x = mod(hsv.x + u_color, 1.0);
-                // if (hsv.x < 0.0) hsv.x += 1.0;
-                hsv[0] = (uniforms.u_color + hsv[0] + 1);
-
-                // gl_FragColor.rgb = convertHSV2RGB(hsl);
-                hsvToRgb(hsv, inOutColor);
-            }
-
-            if (enableSaturation) {
-                // vec3 hsv = convertRGB2HSV(gl_FragColor.xyz);
-                const hsv = rgbToHsv(inOutColor, __hsv);
-
-                // hsv.y *= u_saturation;
-                hsv[1] = uniforms.u_saturation * hsv[1];
-
-                // gl_FragColor.rgb = convertHSV2RGB(hsl);
-                hsvToRgb(hsv, inOutColor);
-            }
-
-            if (enableBrightness) {
-                const brightness = uniforms.u_brightness * 255;
-                // gl_FragColor.rgb = clamp(gl_FragColor.rgb + vec3(u_brightness), vec3(0), vec3(1));
-                // We don't need to clamp because the Uint8ClampedArray does that for us
-                inOutColor[0] += brightness;
-                inOutColor[1] += brightness;
-                inOutColor[2] += brightness;
-            }
-
-            if (enableTintColor) {
-                // vec3 tintRgb = decimalToRgb(u_tintColor);
-                const tintRgb = decimalToRgb(uniforms.u_tintColor);
-
-                // gl_FragColor.rgb *= tintRgb;
-                inOutColor[0] * tintRgb.r;
-                inOutColor[1] * tintRgb.g;
-                inOutColor[2] * tintRgb.b;
-            }
-
-            // gl_FragColor.rgb *= gl_FragColor.a + epsilon;
-            // Now we're doing the reverse, premultiplying by the alpha once again.
-            inOutColor[0] *= alpha;
-            inOutColor[1] *= alpha;
-            inOutColor[2] *= alpha;
-        }
-
-        if ((effects & ShaderManager.EFFECT_INFO.ghost.mask) !== 0) {
-            // gl_FragColor *= u_ghost
-            inOutColor[0] *= uniforms.u_ghost;
-            inOutColor[1] *= uniforms.u_ghost;
-            inOutColor[2] *= uniforms.u_ghost;
-            inOutColor[3] *= uniforms.u_ghost;
-        }
-
-        return inOutColor;
-    }
 
     /**
      * Transform a texture coordinate to one that would be select after applying shader effects.

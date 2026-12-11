@@ -2918,8 +2918,10 @@ class RenderWebGL extends EventEmitter {
             const id = candidateIDs[index];
             if (id !== drawableID) {
                 const drawable = this._allDrawables[id];
-                // Text bubbles aren't considered in "touching" queries
+                // Text bubbles aren't considered in "touching" queries; section 432: nor anything that touches
+                // nothing (pen layers, the camera layer, extension layers), so their pixels are never read for it
                 if (drawable.skin instanceof TextBubbleSkin) continue;
+                if (!usesHitbox(drawable) && !isTilemap(drawable)) continue;
                 if (drawable.skin && drawable._visible) {
                     // If private skin access is disabled, do not allow projects to use touching blocks to guess the
                     // contents of a private skin.

@@ -115,11 +115,8 @@ class TilemapSkin extends Skin {
             u_tileFrames: null,
             u_tileAnimated: 0
         });
-        // touching color reads colors through the silhouette; touching tiles goes through their shapes (section 431)
+        // the outline hull reads tile pixels through the silhouette; touching tiles goes through their shapes (section 431)
         this._silhouette = {
-            colorAtNearest: (vec, dst) => this._colorAt(vec, dst, false),
-            colorAtLinear: (vec, dst) => this._colorAt(vec, dst, true),
-            isTouchingNearest: vec => this.isTouchingNearest(vec),
             isTouchingLinear: vec => this.isTouchingLinear(vec),
             unlazy () {},
             update () {}
@@ -475,7 +472,7 @@ class TilemapSkin extends Skin {
         if (count === 0) return false;
         const across = this._size[0] / tileset.width;
         const down = this._size[1] / tileset.height;
-        // tile coordinates as getLocalPosition works out texture coordinates (a 2D transform: no perspective)
+        // tile coordinates as a drawable's texture coordinates are worked out (a 2D transform: no perspective)
         const m = drawable._inverseMatrix;
         const u0 = (0.5 - ((x * m[0]) + (y * m[4]) + m[12])) * across;
         const v0 = (((x * m[1]) + (y * m[5]) + m[13]) + 0.5) * down;
@@ -980,25 +977,11 @@ class TilemapSkin extends Skin {
         return skin;
     }
 
-    isTouchingNearest (vec) {
-        const skin = this._tilesetPoint(vec, __tilesetPoint, true);
-        return skin ? !!skin.isTouchingNearest(__tilesetPoint) : false;
-    }
-
     isTouchingLinear (vec) {
         const skin = this._tilesetPoint(vec, __tilesetPoint, true);
         return skin ? !!skin.isTouchingLinear(__tilesetPoint) : false;
     }
 
-    _colorAt (vec, dst, linear) {
-        const skin = this._tilesetPoint(vec, __tilesetPoint, false);
-        if (!skin) {
-            dst[0] = dst[1] = dst[2] = dst[3] = 0;
-            return dst;
-        }
-        return linear ? skin._silhouette.colorAtLinear(__tilesetPoint, dst) :
-            skin._silhouette.colorAtNearest(__tilesetPoint, dst);
-    }
 }
 
 module.exports = TilemapSkin;
