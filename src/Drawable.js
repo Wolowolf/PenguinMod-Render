@@ -172,8 +172,6 @@ class Drawable {
 
         this._skinWasAltered = this._skinWasAltered.bind(this);
 
-        this.isTouching = this._isTouchingNever;
-
         this._highQuality = false;
 
         /**
@@ -781,36 +779,6 @@ class Drawable {
     }
 
     /**
-     * @function
-     * @name isTouching
-     * Check if the world position touches the skin.
-     * The caller is responsible for ensuring this drawable's inverse matrix & its skin's silhouette are up-to-date.
-     * @see updateCPURenderAttributes
-     * @param {twgl.v3} vec World coordinate vector.
-     * @return {boolean} True if the world position touches the skin.
-     */
-
-    // `updateCPURenderAttributes` sets this Drawable instance's `isTouching` method
-    // to one of the following three functions:
-    // If this drawable has no skin, set it to `_isTouchingNever`.
-    // Otherwise, if this drawable uses nearest-neighbor scaling at its current scale, set it to `_isTouchingNearest`.
-    // Otherwise, set it to `_isTouchingLinear`.
-    // This allows several checks to be moved from the `isTouching` function to `updateCPURenderAttributes`.
-
-    // eslint-disable-next-line no-unused-vars
-    _isTouchingNever (vec) {
-        return false;
-    }
-
-    _isTouchingNearest (vec) {
-        return this.skin.isTouchingNearest(getLocalPosition(this, vec));
-    }
-
-    _isTouchingLinear (vec) {
-        return this.skin.isTouchingLinear(getLocalPosition(this, vec));
-    }
-
-    /**
      * Get the precise bounds for a Drawable.
      * This function applies the transform matrix to the known convex hull,
      * and then finds the minimum box along the axes.
@@ -950,16 +918,8 @@ class Drawable {
         // CPU rendering always occurs at the "native" size, so no need to scale up this._scale
         if (this.skin) {
             this.skin.updateSilhouette(this._scale);
-
-            if (this.skin.useNearest(this._scale, this)) {
-                this.isTouching = this._isTouchingNearest;
-            } else {
-                this.isTouching = this._isTouchingLinear;
-            }
         } else {
             log.warn(`Could not find skin for drawable with id: ${this._id}`);
-
-            this.isTouching = this._isTouchingNever;
         }
     }
 
@@ -1015,17 +975,6 @@ class Drawable {
      * @param {number} [effectMask] A bitmask for which effects to use. Optional.
      * @returns {Uint8ClampedArray} The dst object filled with the color4b
      */
-    /**
-     * Desktop fork (section 419): a stage point in a Drawable's texture coordinates (getLocalPosition, shared copy).
-     * The caller is responsible for ensuring this drawable's inverse matrix is up-to-date.
-     * @param {Drawable} drawable - the Drawable
-     * @param {twgl.v3} vec - the stage point
-     * @returns {twgl.v3} the point (reused: copy it to keep it)
-     */
-    static pmLocalPosition (drawable, vec) {
-        return getLocalPosition(drawable, vec);
-    }
-
     static sampleColor4b (vec, drawable, dst, effectMask) {
         const localPosition = getLocalPosition(drawable, vec);
         if (localPosition[0] < 0 || localPosition[1] < 0 ||

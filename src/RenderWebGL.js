@@ -39,7 +39,6 @@ const touchingGridSkinKind = skin => {
 // Desktop fork (section 163): shorter runs are drawn one by one, since an instanced call has its own setup
 const BATCH_MIN = 4;
 
-const __isTouchingDrawablesPoint = twgl.v3.create();
 
 // Desktop fork (section 420): rays. [t, nx, ny, column, row, tile] of the shape or tile being tested.
 const __rayHit = [0, 0, 0, 0, 0, 0];
@@ -76,22 +75,16 @@ const rayMeetsRect = (x, y, dx, dy, length, rect) => {
 };
 
 // Desktop fork (section 373): costumes (SVG and bitmap skins) touch by their hitboxes (pm-hitbox.js). Section 430:
-// any other picture a sprite wears by its box (Drawable.pmUsesHitbox); tile maps keep touching by their tiles'
-// pixels; pen layers, pen papers, bubbles, the camera layer and extension layers touch nothing.
+// any other picture a sprite wears by its box (Drawable.pmUsesHitbox); tile maps by their tiles' shapes (section 431,
+// pm-tilemap.js); pen layers, pen papers, bubbles, the camera layer and extension layers touch nothing.
 const usesHitbox = drawable => drawable.pmUsesHitbox();
-// Section 430: the only drawables left to the pixel loops (a tile map's pixels against a hitbox)
-const pixelTouching = drawable => !!drawable.skin && !!drawable.skin.pmTilemap;
+// Section 431: a tile map touches by its tiles' shapes (pm-tilemap.js), not by a hitbox of its own
+const isTilemap = drawable => !!drawable.skin && !!drawable.skin.pmTilemap;
 // The effects that change a costume's outline (its hull is then not the costume's own)
 const SHAPE_EFFECTS = ShaderManager.EFFECTS.reduce((mask, name) => {
     const info = ShaderManager.EFFECT_INFO[name];
     return info.shapeChanges ? mask | info.mask : mask;
 }, 0);
-// A point test for the pixel loops: a hitbox by its polygons, a tile map by its pixels
-const touchTest = drawable => {
-    if (!usesHitbox(drawable)) return point => drawable.isTouching(point);
-    const polygons = drawable.pmHitPolygons();
-    return point => Hitbox.pointInPolygons(polygons, point[0], point[1]);
-};
 
 const __candidatesBounds = new Rectangle();
 // Section 427: pmIsWellInside's matrix through the camera
@@ -1140,31 +1133,9 @@ class RenderWebGL extends EventEmitter {
         const map = this._allDrawables[mapDrawableID];
         if (!drawable || !map || !map.skin || !map.skin.pmTilemap || !drawable._visible || !map._visible) return [];
         if (!usesHitbox(drawable) || drawable.pmHitboxOff) return [];
-        const candidates = this._candidatesTouching(drawableID, [mapDrawableID]);
-        if (candidates.length === 0) return [];
-        const bounds = this._candidatesBounds(candidates);
-        drawable.updateCPURenderAttributes();
-        map.updateCPURenderAttributes();
-        const touching = touchTest(drawable);
-        const skin = map.skin;
-        const found = new Set();
-        const point = __isTouchingDrawablesPoint;
-        // section 425: every tile counts here, solid or not
-        skin.pmSolidOnly = false;
-        try {
-            for (let x = bounds.left; x <= bounds.right; x++) {
-                point[0] = x;
-                for (let y = bounds.bottom; y <= bounds.top; y++) {
-                    point[1] = y;
-                    if (!touching(point) || !map.isTouching(point)) continue;
-                    const id = skin.pmTileAt(Drawable.pmLocalPosition(map, point)) & 0xffff;
-                    if (id !== 0) found.add(id);
-                }
-            }
-        } finally {
-            skin.pmSolidOnly = true;
-        }
-        return [...found];
+        // Section 431: every tile counts here, solid or not, by its shapes
+        map.updateMatrix();
+        return map.skin.pmTilesTouched(map, drawable.pmHitPolygons());
     }
 
     /**
@@ -1787,7 +1758,7 @@ class RenderWebGL extends EventEmitter {
             const answer = this._gridHitboxTouching(drawableID, candidateIDs);
             if (answer !== null) return answer;
         }
-        let candidates = this._cachedCandidatesTouching(drawableID, candidateIDs, useGrid) || this._candidatesTouching(
+        const candidates = this._cachedCandidatesTouching(drawableID, candidateIDs, useGrid) || this._candidatesTouching(
             drawableID,
             // even if passed an invisible drawable, we will NEVER touch it!
             candidateIDs.filter(id => this._allDrawables[id]._visible)
@@ -1798,63 +1769,32 @@ class RenderWebGL extends EventEmitter {
         }
 
         const drawable = this._allDrawables[drawableID];
-        // Desktop fork (section 373): hitboxes against hitboxes; the pixel loop only for the other pairs
-        const pixelCandidates = this._pmHitboxCandidates(drawable, candidates);
-        if (pixelCandidates === true) return true;
-        if (pixelCandidates.length === 0) return false;
-        candidates = pixelCandidates;
-
-        // Get the union of all the candidates intersections.
-        const bounds = this._candidatesBounds(candidates);
-
-        const point = __isTouchingDrawablesPoint;
-
-        drawable.updateCPURenderAttributes();
-        const touching = touchTest(drawable);
-        const tests = candidates.map(candidate => touchTest(candidate.drawable));
-
-        // This is an EXTREMELY brute force collision detector, but it is
-        // still faster than asking the GPU to give us the pixels.
-        for (let x = bounds.left; x <= bounds.right; x++) {
-            // Scratch Space - +y is top
-            point[0] = x;
-            for (let y = bounds.bottom; y <= bounds.top; y++) {
-                point[1] = y;
-                if (touching(point)) {
-                    for (let index = 0; index < tests.length; index++) {
-                        if (tests[index](point)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        return false;
+        // Desktop fork (section 373): hitboxes against hitboxes; section 431: tile maps by their tiles' shapes
+        return this._pmHitboxCandidates(drawable, candidates);
     }
 
     /**
      * Desktop fork (section 373): the hitbox part of a touching question. A drawable with its hitbox off touches
      * nothing and is touched by nothing. Section 430: an asker without a hitbox touches nothing; only tile maps are
-     * left for the pixel loop.
+     * touched by its solid tiles' shapes (section 431).
      * @param {Drawable} drawable - the asker
      * @param {Array<object>} candidates - from _candidatesTouching
-     * @returns {true|Array<object>} true when a hitbox pair overlaps, else the candidates left for the pixel loop
+     * @returns {boolean} whether one is touched
      * @private
      */
     _pmHitboxCandidates (drawable, candidates) {
-        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return [];
+        if (!usesHitbox(drawable) || drawable.pmHitboxOff) return false;
         const polygons = drawable.pmHitPolygons();
-        const rest = [];
         for (let index = 0; index < candidates.length; index++) {
             const other = candidates[index].drawable;
-            if (pixelTouching(other)) {
-                rest.push(candidates[index]);
+            if (isTilemap(other)) {
+                other.updateMatrix();
+                if (other.skin.pmTouches(other, polygons)) return true;
             } else if (usesHitbox(other) && !other.pmHitboxOff) {
                 if (Hitbox.polygonsOverlap(polygons, other.pmHitPolygons())) return true;
             }
         }
-        return rest;
+        return false;
     }
 
     /**
@@ -1864,7 +1804,7 @@ class RenderWebGL extends EventEmitter {
      * @returns {?Array<number>} [x, y] if found, null if not
      */
     getTouchingDrawablesPoint (drawableID, candidateIDs = this._drawList) {
-        let candidates = this._candidatesTouching(
+        const candidates = this._candidatesTouching(
             drawableID,
             // even if passed an invisible drawable, we will NEVER touch it!
             candidateIDs.filter(id => this._allDrawables[id]._visible)
@@ -1876,13 +1816,14 @@ class RenderWebGL extends EventEmitter {
 
         const drawable = this._allDrawables[drawableID];
         // Desktop fork (section 373): a point inside the overlap of the first hitbox pair that overlaps; section 430:
-        // an asker without a hitbox touches nothing, only tile maps are left for the pixel loop
+        // an asker without a hitbox touches nothing; section 431: a tile map by its solid tiles' shapes
         if (!usesHitbox(drawable) || drawable.pmHitboxOff) return null;
-        const pixelCandidates = [];
         for (let index = 0; index < candidates.length; index++) {
             const other = candidates[index].drawable;
-            if (pixelTouching(other)) {
-                pixelCandidates.push(candidates[index]);
+            if (isTilemap(other)) {
+                other.updateMatrix();
+                const point = other.skin.pmTouchPoint(other, drawable.pmHitPolygons());
+                if (point !== null) return point;
                 continue;
             }
             if (!usesHitbox(other) || other.pmHitboxOff) continue;
@@ -1894,35 +1835,6 @@ class RenderWebGL extends EventEmitter {
                 }
             }
         }
-        if (pixelCandidates.length === 0) return null;
-        candidates = pixelCandidates;
-
-        // Get the union of all the candidates intersections.
-        const bounds = this._candidatesBounds(candidates);
-
-        const point = __isTouchingDrawablesPoint;
-
-        drawable.updateCPURenderAttributes();
-        const touching = touchTest(drawable);
-        const tests = candidates.map(candidate => touchTest(candidate.drawable));
-
-        // This is an EXTREMELY brute force collision detector, but it is
-        // still faster than asking the GPU to give us the pixels.
-        for (let x = bounds.left; x <= bounds.right; x++) {
-            // Scratch Space - +y is top
-            point[0] = x;
-            for (let y = bounds.bottom; y <= bounds.top; y++) {
-                point[1] = y;
-                if (touching(point)) {
-                    for (let index = 0; index < tests.length; index++) {
-                        if (tests[index](point)) {
-                            return point;
-                        }
-                    }
-                }
-            }
-        }
-
         return null;
     }
 
@@ -3354,7 +3266,7 @@ class RenderWebGL extends EventEmitter {
      */
     _getTouchingCandidateBounds (drawable) {
         const skin = drawable.skin;
-        // Section 422: a costume touches by its hitbox (touchTest reads its shapes, also in the pixel loop), so its
+        // Section 422: a costume touches by its hitbox (the touching functions read its shapes), so its
         // box comes from its shapes alone: no silhouette is made or updated for it, and its box stays valid while
         // its shapes are the same array (section 430: also any other drawable touching by a hitbox)
         if (usesHitbox(drawable) && !this.pmNoHitboxBoxes) {
