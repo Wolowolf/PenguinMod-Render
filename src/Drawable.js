@@ -13,7 +13,6 @@ const BitmapSkin = require('./BitmapSkin');
 // picture a sprite wears (videos, text, ...) by the box around that picture
 const isCostumeSkin = skin => (skin.constructor === SVGSkin || skin.constructor === BitmapSkin) && !skin.private;
 
-
 const __hullProjection = twgl.m4.ortho(-1, 1, -1, 1, -1, 1);
 const __hullMatrix = twgl.m4.identity();
 const __hitPoint = twgl.v3.create(); // section 373
@@ -114,7 +113,7 @@ class Drawable {
         this.pmHitboxOff = false;
         // Section 430: the drawable of a sprite or the stage (RenderWebGL.pmMarkSpriteDrawable): it touches by a box
         // when it wears a picture that is not a costume; any other drawable that is not a costume (pen layers, pen
-        // papers, bubbles, the camera layer, layers of extensions) touches nothing and is never clicked
+        // papers, the camera layer, layers of extensions) touches nothing and is never clicked
         this.pmSprite = false;
         // Section 379: the automatic hitbox (its fitted shapes, section 381, costume units), made again with the hull
         this._pmTrace = null;
@@ -750,30 +749,6 @@ class Drawable {
         // Search through transformed points to generate box on axes.
         result = result || new Rectangle();
         result.initFromPointsAABB(transformedHullPoints);
-        return result;
-    }
-
-    /**
-     * Get the precise bounds for the upper 8px slice of the Drawable.
-     * Used for calculating where to position a text bubble.
-     * Before calling this, ensure the renderer has updated convex hull points.
-     * @param {?Rectangle} result optional destination for bounds calculation
-     * @return {!Rectangle} Bounds for a tight box around a slice of the Drawable.
-     */
-    getBoundsForBubble (result) {
-        if (this.needsConvexHullPoints()) {
-            throw new Error('Needs updated convex hull points before bubble bounds calculation.');
-        }
-        if (this._transformDirty) {
-            this._calculateTransform();
-        }
-        const slice = 8; // px, how tall the top slice to measure should be.
-        const transformedHullPoints = this._getTransformedHullPoints();
-        const maxY = Math.max.apply(null, transformedHullPoints.map(p => p[1]));
-        const filteredHullPoints = transformedHullPoints.filter(p => p[1] > maxY - slice);
-        // Search through filtered points to generate box on axes.
-        result = result || new Rectangle();
-        result.initFromPointsAABB(filteredHullPoints);
         return result;
     }
 

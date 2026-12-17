@@ -41,16 +41,6 @@ const indexHTML = path.resolve(__dirname, 'index.html');
         t.same(skinSize, nativeSize);
     });
 
-    await test('Text bubble skin size set correctly', async t => {
-        t.plan(1);
-        const skinSize = await page.evaluate(() => {
-            const skinID = render.createTextSkin('say', 'Hello', false);
-            return render.getSkinSize(skinID);
-        });
-        // The subtleties in font rendering may cause the size of the text bubble to vary, so just make sure it's not 0
-        t.notSame(skinSize, [0, 0]);
-    });
-
     // close the browser window we used
     await browser.close();
 })().catch(err => {

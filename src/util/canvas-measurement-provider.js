@@ -41,8 +41,8 @@ class CanvasMeasurementProvider {
     measureText (text) {
         const cacheName = this._ctx.font + text;
         if (!this._cache[cacheName]) {
-            // Desktop fork (section 214): a speech bubble whose text changes every frame kept every width it ever
-            // measured, for as long as the bubble stayed; the cache is emptied when it is full instead
+            // Desktop fork (section 214): a text whose content changes every frame kept every width it ever measured,
+            // for as long as it stayed; the cache is emptied when it is full instead
             if (this._cacheSize >= CanvasMeasurementProvider.CACHE_LIMIT) {
                 this._cache = {};
                 this._cacheSize = 0;

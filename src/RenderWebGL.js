@@ -13,7 +13,6 @@ const RenderConstants = require('./RenderConstants');
 const Silhouette = require('./Silhouette');
 const ShaderManager = require('./ShaderManager');
 const SVGSkin = require('./SVGSkin');
-const TextBubbleSkin = require('./TextBubbleSkin');
 const TextCostumeSkin = require('./TextCostumeSkin');
 const TilemapSkin = require('./pm-tilemap');
 const EffectTransform = require('./EffectTransform');
@@ -32,13 +31,12 @@ const GRID_MIN_CANDIDATES = 64;
 const GRID_MIN_QUERIES = 32;
 // For touching grids: 0 = a skin left out of touching, 1 = usable, 2 = prepared at every question, so not usable.
 const touchingGridSkinKind = skin => {
-    if (!skin || skin instanceof TextBubbleSkin) return 0;
+    if (!skin) return 0;
     return skin.constructor === SVGSkin || skin.constructor === BitmapSkin ? 1 : 2;
 };
 
 // Desktop fork (section 163): shorter runs are drawn one by one, since an instanced call has its own setup
 const BATCH_MIN = 4;
-
 
 // Desktop fork (section 420): rays. [t, nx, ny, column, row, tile] of the shape or tile being tested.
 const __rayHit = [0, 0, 0, 0, 0, 0];
@@ -76,7 +74,7 @@ const rayMeetsRect = (x, y, dx, dy, length, rect) => {
 
 // Desktop fork (section 373): costumes (SVG and bitmap skins) touch by their hitboxes (pm-hitbox.js). Section 430:
 // any other picture a sprite wears by its box (Drawable.pmUsesHitbox); tile maps by their tiles' shapes (section 431,
-// pm-tilemap.js); pen layers, pen papers, bubbles, the camera layer and extension layers touch nothing.
+// pm-tilemap.js); pen layers, pen papers, the camera layer and extension layers touch nothing.
 const usesHitbox = drawable => drawable.pmUsesHitbox();
 // Section 431: a tile map touches by its tiles' shapes (pm-tilemap.js), not by a hitbox of its own
 const isTilemap = drawable => !!drawable.skin && !!drawable.skin.pmTilemap;
@@ -446,7 +444,6 @@ class RenderWebGL extends EventEmitter {
             Drawable,
             Skin,
             BitmapSkin,
-            TextBubbleSkin,
             PenSkin,
             SVGSkin,
             CanvasMeasurementProvider,
@@ -894,23 +891,6 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Create a new SVG skin using the text skin creator. The rotation center
-     * is always placed at the top left.
-     * @param {!string} type - either "say" or "think".
-     * @param {!string} text - the text for the bubble.
-     * @param {!boolean} pointsLeft - which side the bubble is pointing.
-     * @param {!object} props - text props.
-     * @returns {!int} the ID for the new skin.
-     */
-    createTextSkin (type, text, pointsLeft, props) {
-        const skinId = this._nextSkinId++;
-        const newSkin = new TextBubbleSkin(skinId, this);
-        newSkin.setTextBubble(type, text, pointsLeft, props);
-        this._allSkins[skinId] = newSkin;
-        return skinId;
-    }
-
-    /**
      * Update an existing SVG skin, or create an SVG skin if the previous skin was not SVG.
      * @param {!int} skinId the ID for the skin to change.
      * @param {!string} svgData - new SVG to use.
@@ -971,28 +951,8 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Update a skin using the text skin creator.
-     * @param {!int} skinId the ID for the skin to change.
-     * @param {!string} type - either "say" or "think".
-     * @param {!string} text - the text for the bubble.
-     * @param {!boolean} pointsLeft - which side the bubble is pointing.
-     * @param {!object} props - the text props.
-     */
-    updateTextSkin (skinId, type, text, pointsLeft, props) {
-        if (this._allSkins[skinId] instanceof TextBubbleSkin) {
-            this._allSkins[skinId].setTextBubble(type, text, pointsLeft, props);
-            return;
-        }
-
-        const newSkin = new TextBubbleSkin(skinId, this);
-        newSkin.setTextBubble(type, text, pointsLeft, props);
-        this._reskin(skinId, newSkin);
-    }
-
-    /**
      * Update a skin using the text costume svg creator.
      * @param {!object} textState the state to apply.
-     * @param {!boolean} pointsLeft - which side the bubble is pointing.
      * @returns {number} the the skin id
      */
     updateTextCostumeSkin (textState) {
@@ -1680,51 +1640,6 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Get the precise bounds for a Drawable around the top slice.
-     * Used for positioning speech bubbles more closely to the sprite.
-     * @param {int} drawableID ID of Drawable to get bubble bounds for.
-     * @return {object} Bounds for a tight box around the Drawable top slice.
-     */
-    getBoundsForBubble (drawableID) {
-        const drawable = this._allDrawables[drawableID];
-        // Tell the Drawable about its updated convex hull, if necessary.
-        if (drawable.needsConvexHullPoints()) {
-            const points = this._getConvexHullPointsForDrawable(drawableID);
-            drawable.setConvexHullPoints(points);
-        }
-        const bounds = drawable.getBoundsForBubble();
-        // In debug mode, draw the bounds.
-        if (this._debugCanvas) {
-            const gl = this._gl;
-            this._debugCanvas.width = gl.canvas.width;
-            this._debugCanvas.height = gl.canvas.height;
-            const context = this._debugCanvas.getContext('2d', {
-                willReadFrequently: true
-            });
-            context.drawImage(gl.canvas, 0, 0);
-            context.strokeStyle = '#FF0000';
-            const pr = window.devicePixelRatio;
-            context.strokeRect(
-                pr * (bounds.left + this._nativeSize[0] / 2),
-                pr * (-bounds.top + this._nativeSize[1] / 2),
-                pr * (bounds.right - bounds.left),
-                pr * (-bounds.bottom + bounds.top)
-            );
-        }
-        return bounds;
-    }
-
-    /**
-     * Get the current skin (costume) size of a Drawable.
-     * @param {int} drawableID The ID of the Drawable to measure.
-     * @return {Array<number>} Skin size, width and height.
-     */
-    getCurrentSkinSize (drawableID) {
-        const drawable = this._allDrawables[drawableID];
-        return this.getSkinSize(drawable.skin.id);
-    }
-
-    /**
      * Get the size of a skin by ID.
      * @param {int} skinID The ID of the Skin to measure.
      * @return {Array<number>} Skin size, width and height.
@@ -1927,7 +1842,7 @@ class RenderWebGL extends EventEmitter {
      * candidate drawable IDs are provided.    Used for determining what is clicked
      * or dragged.    Will not select hidden / ghosted sprites.
      * Desktop fork (section 430): by hitboxes, as touching sees them: the topmost drawable whose hitbox touches the
-     * picking area (a sprite with its hitbox off, pen layers, bubbles and extension layers are never picked).
+     * picking area (a sprite with its hitbox off, pen layers and extension layers are never picked).
      *
      * @param {int} centerX The client x coordinate of the picking location.
      * @param {int} centerY The client y coordinate of the picking location.
@@ -2386,7 +2301,7 @@ class RenderWebGL extends EventEmitter {
      */
     /**
      * Desktop fork (section 427): move the camera. One matrix in front of the stage's projection: no drawable
-     * changes, except those fixed to the screen (a few: interface sprites, the backdrop, bubbles), which get the
+     * changes, except those fixed to the screen (a few: interface sprites, the backdrop), which get the
      * camera's inverse in front of their own matrix. A zoom of 0 or less is taken as 1 %.
      * @param {number} x - the world x at the middle of the stage
      * @param {number} y - the world y at the middle of the stage
@@ -2475,7 +2390,7 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Section 427: fix a drawable to the screen (interface sprites, the backdrop, bubbles, the video): its
+     * Section 427: fix a drawable to the screen (interface sprites, the backdrop, the video): its
      * position, size and direction are then screen coordinates, and the camera does not move it.
      * @param {int} drawableID - the drawable
      * @param {boolean} fixed - fixed to the screen
@@ -2545,26 +2460,6 @@ class RenderWebGL extends EventEmitter {
             if (polygons.length > 0) return this._pmScreenBox(polygons, true);
         }
         return this._pmScreenBox(drawable._getTransformedHullPoints(), false);
-    }
-
-    /**
-     * Section 427: getBoundsForBubble on the screen (bubbles are fixed to the screen).
-     * @param {int} drawableID - the drawable
-     * @returns {Rectangle} the box around the top 8 screen units of the outline
-     */
-    pmScreenBoundsForBubble (drawableID) {
-        if (this._pmView === null) return this.getBoundsForBubble(drawableID);
-        this.getBounds(drawableID); // the outline, made when needed
-        const v = this._pmView;
-        const points = this._allDrawables[drawableID]._getTransformedHullPoints().map(p => [
-            (v[0] * p[0]) + (v[2] * p[1]) + v[4],
-            (v[1] * p[0]) + (v[3] * p[1]) + v[5]
-        ]);
-        let maxY = -Infinity;
-        for (const p of points) if (p[1] > maxY) maxY = p[1];
-        const result = new Rectangle();
-        result.initFromPointsAABB(points.filter(p => p[1] > maxY - 8));
-        return result;
     }
 
     /**
@@ -2918,9 +2813,8 @@ class RenderWebGL extends EventEmitter {
             const id = candidateIDs[index];
             if (id !== drawableID) {
                 const drawable = this._allDrawables[id];
-                // Text bubbles aren't considered in "touching" queries; section 432: nor anything that touches
-                // nothing (pen layers, the camera layer, extension layers), so their pixels are never read for it
-                if (drawable.skin instanceof TextBubbleSkin) continue;
+                // Section 432: anything that touches nothing (pen layers, the camera layer, extension layers) is
+                // left out, so its pixels are never read for it
                 if (!usesHitbox(drawable) && !isTilemap(drawable)) continue;
                 if (drawable.skin && drawable._visible) {
                     // If private skin access is disabled, do not allow projects to use touching blocks to guess the
@@ -2981,7 +2875,7 @@ class RenderWebGL extends EventEmitter {
         let same = source !== null && source.length === candidateIDs.length;
         for (let i = 0; same && i < source.length; i++) same = source[i] === candidateIDs[i];
         if (!same) {
-            // Same order as _candidatesTouching. Drawables without a skin and text bubbles are left out; visibility
+            // Same order as _candidatesTouching. Drawables without a skin are left out; visibility
             // and private skins are checked at every query, as before. Bounds are filled in when first needed.
             const ids = [];
             const drawables = [];
@@ -2991,7 +2885,7 @@ class RenderWebGL extends EventEmitter {
                 const drawable = this._allDrawables[id];
                 // A missing drawable makes the full check throw, as before.
                 if (!drawable) return null;
-                if (!drawable.skin || drawable.skin instanceof TextBubbleSkin) continue;
+                if (!drawable.skin) continue;
                 // Other skins are prepared at every query (see _getTouchingCandidateBounds).
                 if (drawable.skin.constructor !== SVGSkin && drawable.skin.constructor !== BitmapSkin) return null;
                 ids.push(id);
@@ -3244,7 +3138,7 @@ class RenderWebGL extends EventEmitter {
             if (touchingGridSkinKind(skin) === 2) return false;
             grid.skins[i] = skin;
         }
-        if (!skin || skin instanceof TextBubbleSkin || !drawable._visible) {
+        if (!skin || !drawable._visible) {
             grid.remove(i);
             return true;
         }
@@ -4087,13 +3981,6 @@ class RenderWebGL extends EventEmitter {
     requestSnapshot (callback) {
         this.dirty = true;
         this._snapshotCallbacks.push(callback);
-    }
-
-    getBubbleDefaults () {
-        const bubble = new TextBubbleSkin();
-        const props = bubble.getAllProps();
-        bubble.dispose();
-        return props;
     }
 
     getPenDrawableId () {

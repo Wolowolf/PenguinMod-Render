@@ -105,8 +105,8 @@ class TextWrapper {
             lines.push(currentLine);
         }
 
-        // Desktop fork (section 214): a speech bubble whose text changes every frame ("HP 658", "HP 659", ...) kept every
-        // text it ever showed, for as long as the bubble stayed; the cache is emptied when it is full instead
+        // Desktop fork (section 214): a text whose content changes every frame ("HP 658", "HP 659", ...) kept every text
+        // it ever showed, for as long as it stayed; the cache is emptied when it is full instead
         if (this._cacheSize >= TextWrapper.CACHE_LIMIT) {
             this._cache = {};
             this._cacheSize = 0;
