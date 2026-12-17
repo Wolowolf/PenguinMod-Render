@@ -649,6 +649,25 @@ class Drawable {
     }
 
     /**
+     * Section 465: this drawable's hitbox shapes before they are placed (shared by pmHitPolygons and the physics
+     * extension, RenderWebGL.pmHitboxBodyShapes): its costume's own shapes, else its automatic hitbox (sections 379,
+     * 381); any other picture: the box around it (section 430). Costume units around the rotation center, y up.
+     * @return {Array<Array<number>>} convex cores, flat [x0, y0, ...], a rounded one with its radius `r`
+     */
+    pmHitShapes () {
+        const skin = this.skin;
+        if (!skin) return [];
+        if (isCostumeSkin(skin)) {
+            if (skin.pmHitPolys) return skin.pmHitPolys;
+            if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);
+            return this._pmTrace.polygons;
+        }
+        const [width, height] = skin.size;
+        const [cx, cy] = skin.rotationCenter;
+        return width > 0 && height > 0 ? [[-cx, cy - height, width - cx, cy - height, width - cx, cy, -cx, cy]] : [];
+    }
+
+    /**
      * Desktop fork (section 373): this drawable's hitbox as convex polygons in stage space: its costume's own shapes
      * (skin.pmHitPolys, costume units around the rotation center, y up) or else its automatic hitbox (sections 379,
      * 381), moved, turned and scaled like the drawable. Kept until the transform, outline or skin changes.
@@ -659,21 +678,7 @@ class Drawable {
         const skin = this.skin;
         const polygons = [];
         if (skin) {
-            let shapes;
-            if (isCostumeSkin(skin)) {
-                // The costume's own shapes, else its automatic hitbox (sections 379, 381)
-                shapes = skin.pmHitPolys;
-                if (!shapes) {
-                    if (!this._pmTrace) this._pmTrace = this._renderer._pmTraceDrawable(this._id);
-                    shapes = this._pmTrace.polygons;
-                }
-            } else {
-                // Section 430: any other picture: the box around it
-                const [width, height] = skin.size;
-                const [cx, cy] = skin.rotationCenter;
-                shapes = width > 0 && height > 0 ?
-                    [[-cx, cy - height, width - cx, cy - height, width - cx, cy, -cx, cy]] : [];
-            }
+            const shapes = this.pmHitShapes();
             if (this._transformDirty) this._calculateTransform();
             const tm = twgl.m4.multiply(this._uniforms.u_modelMatrix, __hullProjection, __hullMatrix);
             const size = skin.size;

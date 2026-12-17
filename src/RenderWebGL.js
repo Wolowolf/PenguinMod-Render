@@ -2541,6 +2541,45 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
+     * Section 465: the hitbox shapes of a drawable as a physics body's shapes: stage units around its position, y up,
+     * scaled (and flipped) like the drawable but not turned (the body turns them). Rounded shapes keep their radius
+     * while the drawable is scaled the same both ways, else become plain polygons, as in Drawable.pmHitPolygons.
+     * @param {int} drawableID - the drawable
+     * @returns {Array<Array<number>>} convex cores, flat [x0, y0, ...], a rounded one with its radius `r`; none when
+     *     the hitbox is off or empty
+     */
+    pmHitboxBodyShapes (drawableID) {
+        const drawable = this._allDrawables[drawableID];
+        if (!drawable || drawable.pmHitboxOff || !drawable.pmUsesHitbox()) return [];
+        const sx = drawable.scale[0] / 100;
+        const sy = drawable.scale[1] / 100;
+        const even = Math.abs(Math.abs(sx) - Math.abs(sy)) <= 1e-9 * Math.max(Math.abs(sx), Math.abs(sy));
+        const out = [];
+        for (let source of drawable.pmHitShapes()) {
+            if (source.r && !even) source = Hitbox.roundedToPolygon(source);
+            const shape = new Array(source.length);
+            for (let i = 0; i < source.length; i += 2) {
+                shape[i] = source[i] * sx;
+                shape[i + 1] = source[i + 1] * sy;
+            }
+            if (source.r) shape.r = source.r * Math.abs(sx);
+            out.push(shape);
+        }
+        return out;
+    }
+
+    /**
+     * Section 465: whether two shapes (flat convex cores, a rounded one with its radius `r`) overlap, by the same test
+     * as hitbox touching (pm-hitbox.js shapesTouch); the physics extension asks it for its objects.
+     * @param {Array<number>} a - shape
+     * @param {Array<number>} b - shape
+     * @returns {boolean} whether they overlap
+     */
+    pmShapesTouch (a, b) {
+        return Hitbox.shapesTouch(a, b);
+    }
+
+    /**
      * Desktop fork (section 373): "touching x y" and "touching rectangle": whether the hitbox touches a rectangle
      * (a point when it has no size), its edge included.
      * @param {int} drawableID - the drawable
