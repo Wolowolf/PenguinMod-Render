@@ -407,15 +407,6 @@ class RenderWebGL extends EventEmitter {
         this.renderOffscreen = true;
 
         /**
-         * Whether projects should be able to access the contents of private skins such as webcams.
-         * If set to false, routines such as extractColor will ignore private skins.
-         * Private skins will still be rendered on the canvas regardless of this setting.
-         * This is set to true by default for compatibility with vanilla Scratch.
-         * @type {boolean}
-         */
-        this.allowPrivateSkinAccess = true;
-
-        /**
          * Suggested maximum texture size in texels. This is not a hard limit.
          * Defualt value is same as Scratch's SVGSkin max.
          * @type {number}
@@ -483,19 +474,6 @@ class RenderWebGL extends EventEmitter {
             }
         }
         this.emit(RenderConstants.Events.RenderQualityUpdated);
-    }
-
-    /**
-     * Configure whether the renderer should let projects access private skins.
-     * @param {boolean} allowPrivateSkinAccess Whether projects can access private skins or not.
-     */
-    setPrivateSkinAccess (allowPrivateSkinAccess) {
-        this.allowPrivateSkinAccess = allowPrivateSkinAccess;
-        this._touchingChanges++;
-        this.emit(
-            RenderConstants.Events.AllowPrivateSkinAccessChanged,
-            allowPrivateSkinAccess
-        );
     }
 
     /**
@@ -2727,7 +2705,6 @@ class RenderWebGL extends EventEmitter {
     _pmRayCandidate (drawable, id, index) {
         const ray = this._pmRay;
         if (id === ray.exclude || !drawable._visible || !usesHitbox(drawable) || drawable.pmHitboxOff) return;
-        if (!this.allowPrivateSkinAccess && drawable.skin.private) return;
         if (!rayMeetsRect(ray.x, ray.y, ray.dx, ray.dy, ray.best, this._getTouchingCandidateBounds(drawable))) return;
         const hit = __rayHit;
         hit[0] = ray.length;
@@ -2863,7 +2840,6 @@ class RenderWebGL extends EventEmitter {
                 if (drawable.skin && drawable._visible) {
                     // If private skin access is disabled, do not allow projects to use touching blocks to guess the
                     // contents of a private skin.
-                    if (!this.allowPrivateSkinAccess && drawable.skin.private) continue;
 
                     // Update the CPU position data and get the bounds, pushed out to integers (cached: see below).
                     const candidateBounds = this._getTouchingCandidateBounds(drawable);
@@ -2956,7 +2932,6 @@ class RenderWebGL extends EventEmitter {
                 return null;
             }
             if (id === drawableID || !drawable._visible) continue;
-            if (!this.allowPrivateSkinAccess && drawable.skin.private) continue;
             let candidateBounds = rects[i];
             if (candidateBounds === null) {
                 // Not prepared since the last change: prepare it now, as the full check would.
@@ -3006,7 +2981,6 @@ class RenderWebGL extends EventEmitter {
             const id = grid.ids[i];
             const drawable = grid.drawables[i];
             if (id === drawableID || !drawable._visible) continue;
-            if (!this.allowPrivateSkinAccess && drawable.skin.private) continue;
             result.push({id, drawable, intersection: Rectangle.intersect(bounds, grid.rects[i])});
         }
         return result;
@@ -3032,12 +3006,10 @@ class RenderWebGL extends EventEmitter {
         if (!this._readyTouchingGrid(grid, candidateIDs)) return null;
         const polygons = drawable.pmHitPolygons();
         if (polygons.length === 0) return false;
-        const allowPrivate = this.allowPrivateSkinAccess;
         let other = false;
         const touching = grid.some(bounds, i => {
             const candidate = grid.drawables[i];
             if (grid.ids[i] === drawableID || !candidate._visible) return false;
-            if (!allowPrivate && candidate.skin.private) return false;
             if (!usesHitbox(candidate)) {
                 other = true;
                 return false;

@@ -21,11 +21,6 @@ module.exports = {
         UseHighQualityRenderChanged: 'UseHighQualityRenderChanged',
 
         /**
-         * Event emitted when the private skin access option changes.
-         */
-        AllowPrivateSkinAccessChanged: 'AllowPrivateSkinAccessChanged',
-
-        /**
          * NativeSizeChanged event
          *
          * @event RenderWebGL#event:NativeSizeChanged
