@@ -5,7 +5,7 @@ const RenderConstants = require('./RenderConstants');
 const ShaderManager = require('./ShaderManager');
 const log = require('./util/log');
 const DrawModes = require('./DrawModes');
-const {roundedToPolygon} = require('./pm-hitbox');
+const {roundedToPolygon, polygonsBox} = require('./pm-hitbox');
 const SVGSkin = require('./SVGSkin');
 const BitmapSkin = require('./BitmapSkin');
 
@@ -117,6 +117,7 @@ class Drawable {
         this.pmSprite = false;
         // Section 379: the automatic hitbox (its fitted shapes, section 381, costume units), made again with the hull
         this._pmTrace = null;
+        this._pmHitQuad = null; // section 509: the box around it (pmHitQuad)
         // Section 427: fixed to the screen (RenderWebGL.pmSetDrawableFixed): its position, size and direction are
         // screen coordinates; while the camera is moved, its matrix gets the camera's inverse in front
         // (_calculateTransform), so it is drawn and touched where it shows.
@@ -626,6 +627,7 @@ class Drawable {
         this._convexHullDirty = true;
         this._pmHitDirty = true;
         this._pmTrace = null;
+        this._pmHitQuad = null;
         this._clearTouchingCache();
     }
 
@@ -665,6 +667,26 @@ class Drawable {
         const [width, height] = skin.size;
         const [cx, cy] = skin.rotationCenter;
         return width > 0 && height > 0 ? [[-cx, cy - height, width - cx, cy - height, width - cx, cy, -cx, cy]] : [];
+    }
+
+    /**
+     * Section 509: the box around this drawable's hitbox shapes on its picture's own square (what the model matrix
+     * places; the same maths as pmHitPolygons), kept until the skin, its shapes or an effect that changes them does.
+     * @return {Array<number>} [middle x, middle y, half the width, half the height]; NaN without shapes
+     */
+    pmHitQuad () {
+        if (this._pmHitQuad === null) {
+            const box = polygonsBox(this.pmHitShapes());
+            const size = this.skin.size;
+            const center = this.skin.rotationCenter;
+            this._pmHitQuad = [
+                0.5 - ((center[0] + ((box[0] + box[2]) / 2)) / size[0]),
+                ((center[1] - ((box[1] + box[3]) / 2)) / size[1]) - 0.5,
+                (box[2] - box[0]) / (2 * size[0]),
+                (box[3] - box[1]) / (2 * size[1])
+            ];
+        }
+        return this._pmHitQuad;
     }
 
     /**

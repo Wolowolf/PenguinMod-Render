@@ -1419,7 +1419,9 @@ class RenderWebGL extends EventEmitter {
                     : startIndex;
             newIndex = Math.max(newIndex, min);
 
-            newIndex = Math.min(newIndex, endIndex);
+            // Section 509: the drawable itself is out of the list here, so its group's last place is endIndex - 1; one
+            // further is inside the next group (a sprite sent to the front lay above the tile maps in front of all sprites)
+            newIndex = Math.min(newIndex, endIndex - 1);
 
             // Insert at new index.
             this._drawList.splice(newIndex, 0, drawableID);
@@ -1607,18 +1609,19 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Desktop fork (section 172): quick check for "if on edge, bounce". The outline always lies inside the box of the
-     * costume's whole picture, so when that box is more than 1 pixel (for rounding) inside the given area, the outline
-     * is too and need not be worked out. Only with a known outline: working it out has effects of its own (later
-     * getFastBounds answers use it). NaN answers false.
+     * Desktop fork (section 172): quick check for "touching edge" and "bounce off camera edge" (section 509: by the
+     * hitbox, before: the outline). The hitbox always lies inside the turned box around its shapes, so when that box is
+     * more than 1 pixel (for rounding) inside the given area, the hitbox is too and need not be placed. NaN answers
+     * false.
      * @param {int} drawableID ID of the Drawable to check.
      * @param {number} halfWidth Half the width of the area, centred on 0, 0.
      * @param {number} halfHeight Half the height of the area.
-     * @return {boolean} True when the Drawable surely does not reach the area's edges; false means "ask getBounds".
+     * @return {boolean} True when the hitbox surely does not reach the area's edges; false means "ask pmScreenBounds".
      */
     pmIsWellInside (drawableID, halfWidth, halfHeight) {
         const drawable = this._allDrawables[drawableID];
-        if (this._debugCanvas || drawable.needsConvexHullPoints()) return false;
+        if (!usesHitbox(drawable)) return false;
+        const [midU, midV, halfU, halfV] = drawable.pmHitQuad();
         if (drawable._transformDirty) drawable._calculateTransform();
         // The same maths as Rectangle.initFromModelMatrix, without making a Rectangle
         let m = drawable._uniforms.u_modelMatrix;
@@ -1633,10 +1636,12 @@ class RenderWebGL extends EventEmitter {
             m[12] = (v[0] * w[12]) + (v[2] * w[13]) + v[4];
             m[13] = (v[1] * w[12]) + (v[3] * w[13]) + v[5];
         }
-        const x = Math.abs(0.5 * m[0]) + Math.abs(0.5 * m[4]);
-        const y = Math.abs(0.5 * m[1]) + Math.abs(0.5 * m[5]);
-        return m[12] - x > 1 - halfWidth && m[12] + x < halfWidth - 1 &&
-            m[13] - y > 1 - halfHeight && m[13] + y < halfHeight - 1;
+        const cx = (m[0] * midU) + (m[4] * midV) + m[12];
+        const cy = (m[1] * midU) + (m[5] * midV) + m[13];
+        const x = (Math.abs(m[0]) * halfU) + (Math.abs(m[4]) * halfV);
+        const y = (Math.abs(m[1]) * halfU) + (Math.abs(m[5]) * halfV);
+        return cx - x > 1 - halfWidth && cx + x < halfWidth - 1 &&
+            cy - y > 1 - halfHeight && cy + y < halfHeight - 1;
     }
 
     /**
@@ -2445,8 +2450,8 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
-     * Section 427: a drawable's box on the screen, after the camera, for "touching edge", "if on edge, bounce" and
-     * screen space work. Without a moved camera the same as getBounds / pmHitboxBounds.
+     * Section 427: a drawable's box on the screen, after the camera, for "touching edge", "bounce off camera edge"
+     * and screen space work. Without a moved camera the same as getBounds / pmHitboxBounds.
      * @param {int} drawableID - the drawable
      * @param {boolean} hitbox - the hitbox's box (pmHitboxBounds) instead of the outline's (getBounds)
      * @returns {?Rectangle} the box; null as pmHitboxBounds gives it
